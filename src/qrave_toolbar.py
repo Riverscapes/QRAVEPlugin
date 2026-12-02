@@ -50,6 +50,7 @@ from .dock_widget import QRAVEDockWidget
 from .frm_project_bounds import FrmProjectBounds
 from .icon_utils import qrave_icon
 from .meta_widget import QRAVEMetaWidget
+from .network_diagnostics_dialog import NetworkDiagnosticsDialog
 
 # Initialize Qt resources from file resources.py
 # Import the code for the dialog
@@ -286,10 +287,20 @@ class QRAVE:
         # Open a project bounds dialog
         self.generate_project_bounds.triggered.connect(lambda: self.show_project_bounds())
 
+        self.diagnostics_action = QAction(
+            qrave_icon("data-exchange-icon.svg"),
+            self.tr("Diagnose Connection to Data Exchange..."),
+            self.iface.mainWindow(),
+        )
+        self.diagnostics_action.setToolTip(self.tr("Run connection tests to the Data Exchange and produce a report you can send to support"))
+        self.diagnostics_action.triggered.connect(self.diagnostics_load)
+        self.actions.append(self.diagnostics_action)
+
         m_tools.addAction(self.net_sync_action)
         m_tools.addAction(self.find_resources_action)
         m_tools.addSeparator()
         m_tools.addAction(self.generate_project_bounds)
+        m_tools.addAction(self.diagnostics_action)
         m_tools.addSeparator()
         m_tools.addAction(self.raveOptionsAction)
 
@@ -789,6 +800,16 @@ class QRAVE:
         Open the About dialog
         """
         dialog = AboutDialog()
+        dialog.exec()
+
+    def diagnostics_load(self) -> None:
+        """
+        Open the Data Exchange connectivity diagnostics dialog.
+
+        This is the support tool: the user runs it, presses "Copy report" and pastes
+        the result into an email, so upload failures can be diagnosed remotely.
+        """
+        dialog = NetworkDiagnosticsDialog(iface=self.iface, parent=self.iface.mainWindow(), log=self.settings.log)
         dialog.exec()
 
     def redock_widgets(self) -> None:

@@ -40,6 +40,15 @@ from .ui.project_upload_dialog_ui import Ui_Dialog
 MESSAGE_CATEGORY = CONSTANTS["logCategory"]
 LOG_FILE = "RiverscapesViewer-Upload.log"
 
+# Once every file is in the upload bucket, the server-side job (finalize -> the
+# upload-watcher copy into the Warehouse) runs asynchronously and can legitimately
+# take a long time on a big project.  The files are already uploaded at that point,
+# so running long is NOT a failure -- we warn and keep polling, and only give up
+# after SERVER_JOB_TIMEOUT_S with a message that says so.
+SERVER_JOB_SOFT_WARN_S = 5 * 60
+SERVER_JOB_TIMEOUT_S = 30 * 60
+SERVER_JOB_POLL_MS = 10_000
+
 # Here are the states we're going to pass through
 
 
@@ -124,12 +133,17 @@ class ProjectUploadDialog(QDialog, Ui_Dialog):
         self.last_upload_check: datetime.datetime = None
         self.progress: int = 0
         self.upload_start_time: datetime.datetime = None
+        # Set once we have warned that the server-side job is taking a while, so the
+        # warning appears exactly once per upload attempt (see
+        # handle_wait_for_upload_completion).
+        self._server_job_warned: bool = False
         ########################################################
 
         # The queue processor signals needs to get hooked into the UI slots
         self.queue.progress_signal.connect(self.upload_progress)
         self.queue.complete_signal.connect(self.handle_uploads_complete)
         self.queue.cancelled_signal.connect(self.handle_uploads_cancelled)
+        self.queue.failed_signal.connect(self.handle_uploads_failed)
 
         # Read the warehouse tag from the project XML
         if warehouse_tag is not None:
@@ -424,6 +438,7 @@ class ProjectUploadDialog(QDialog, Ui_Dialog):
         self.last_upload_check = None
         self.progress = 0
         self.upload_start_time = None
+        self._server_job_warned = False
         # Reset the queue and the upload digest
         self.queue.reset()
 
@@ -1434,6 +1449,40 @@ class ProjectUploadDialog(QDialog, Ui_Dialog):
         self.recalc_state()
 
     @pyqtSlot()
+    def handle_uploads_failed(self):
+        """One or more files failed to upload (after the queue's retries).
+
+        This is deliberately NOT routed through ``handle_uploads_complete``: calling
+        finalize now would have the server close the multipart uploads and ingest a
+        project that is missing files, which shows up either as an opaque server-side
+        error or as a silently incomplete project on the Data Exchange.
+
+        The user is told exactly which files failed so they can fix the cause (usually
+        a blocked/slow connection) and click Start again.
+        """
+        failed = list(self.queue.failed_tasks)
+        self.upload_log("Upload aborted: the following files did NOT upload.", Qgis.Critical, is_header=True)
+        detail_lines = []
+        for task in failed:
+            self.upload_log(f"  - FAILED: {task.rel_path} ({task.total_size:,} bytes) -- {task.error}", Qgis.Critical)
+            detail_lines.append(f"{task.rel_path}  ({task.total_size:,} bytes)\n    {task.error}")
+
+        self.upload_log("The project was NOT finalized. No partial project was created on the Data Exchange.", Qgis.Critical)
+        self.upload_log("Fix the connection problem (see Tools -> Diagnose Connection) then click Start to retry.", Qgis.Critical)
+
+        shown = failed[:20]
+        detail = "\n".join(detail_lines[:20])
+        if len(failed) > len(shown):
+            detail += f"\n... and {len(failed) - len(shown)} more file(s). See the log for the full list."
+
+        self.error = ProjectUploadDialogError(
+            f"{len(failed)} file(s) failed to upload",
+            f"The upload was stopped and the project was NOT finalized, so nothing partial was created.\n\nFiles that failed:\n{detail}\n\nThe full log is at: {self.upload_log_path}",
+        )
+        self.flow_state = ProjectUploadDialogStateFlow.ERROR
+        self.recalc_state()
+
+    @pyqtSlot()
     def handle_uploads_cancelled(self):
         self.upload_log("Upload Queue Cancelled", Qgis.Warning)
         # Reset all state back to the beginning so we can click "start" again if we want
@@ -1533,29 +1582,43 @@ class ProjectUploadDialog(QDialog, Ui_Dialog):
                 os.path.join(self.project_xml.project_dir, "project.rs.xml"),
                 self.handle_all_done,
             )
-        # Timeout case
-        elif total_duration_s >= 300:
-            # If it failed we need to handle that
+        # Timeout case. Only reached when the server-side job never reported a
+        # terminal status within SERVER_JOB_TIMEOUT_S. Every file is already in the
+        # bucket by now, so this is reported as "we stopped waiting", NOT as an
+        # upload failure (it used to be reported as a failure after only 5 minutes).
+        elif total_duration_s >= SERVER_JOB_TIMEOUT_S:
             self.upload_log(
-                "Upload Timed-Out after 300 seconnds (5min)" + "\n" * 3,
-                Qgis.Critical,
+                f"Stopped waiting for the server-side job after {int(total_duration_s):,} seconds. All files were uploaded successfully -- the project may still finish processing.",
+                Qgis.Warning,
                 task,
             )
+            project_url = f"{CONSTANTS['warehouseUrl']}/p/{self.new_project_id}" if self.new_project_id else CONSTANTS["warehouseUrl"]
             self.error = ProjectUploadDialogError(
-                "Upload failed",
-                "The upload took too long to complete. It's possible the upload failed. Check the logs to see the reason.",
+                "Still processing server-side",
+                f"All {len(self.queue.completed_tasks):,} file(s) uploaded successfully, but the Data Exchange "
+                f"has not reported the project as ready after {int(total_duration_s / 60)} minutes.\n\n"
+                "This is usually just a slow server-side copy of a large project and is NOT an upload failure: "
+                f"check {project_url} in a few minutes before retrying.\n\n"
+                f"The full log is at: {self.upload_log_path}",
             )
             self.flow_state = ProjectUploadDialogStateFlow.ERROR
 
         else:
+            # Still processing server-side: normal for a large project. Warn once that
+            # this is taking a while (and that it is not a failure), then keep polling.
+            if total_duration_s >= SERVER_JOB_SOFT_WARN_S and not self._server_job_warned:
+                self._server_job_warned = True
+                self.upload_log(
+                    f"Server-side processing has been running for {int(total_duration_s / 60)} minutes. All files have been uploaded, so this is NOT an upload failure -- still waiting for the Data Exchange to finish copying the project.",
+                    Qgis.Warning,
+                )
             # Wait 10 seconds and then check again
             self.upload_log(
                 f"Waiting 10 seconds then trying again... Waited so far: {int(total_duration_s):,} seconds",
                 Qgis.Info,
             )
-            # Wait 10 seconds and then check again
             QTimer.singleShot(
-                10000,
+                SERVER_JOB_POLL_MS,
                 lambda: self.dataExchangeAPI.check_upload(self.upload_digest.token, self.handle_wait_for_upload_completion),
             )
 

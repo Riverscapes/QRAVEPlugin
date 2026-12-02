@@ -183,11 +183,13 @@ try:
     NET_CONTENT_LENGTH_HEADER = QNetworkRequest.KnownHeaders.ContentLengthHeader
     NET_OP_CANCELED_ERROR = QNetworkReply.NetworkError.OperationCanceledError
     NET_NO_ERROR = QNetworkReply.NetworkError.NoError
+    NET_HTTP_STATUS_ATTRIBUTE = QNetworkRequest.Attribute.HttpStatusCodeAttribute
 except AttributeError:
     # Qt 5 / PyQt5
     NET_CONTENT_LENGTH_HEADER = QNetworkRequest.ContentLengthHeader  # type: ignore[attr-defined]
     NET_OP_CANCELED_ERROR = QNetworkReply.OperationCanceledError  # type: ignore[attr-defined]
     NET_NO_ERROR = QNetworkReply.NoError  # type: ignore[attr-defined]
+    NET_HTTP_STATUS_ATTRIBUTE = QNetworkRequest.HttpStatusCodeAttribute  # type: ignore[attr-defined]
 
 
 # ── QGIS API compatibility ────────────────────────────────────────────────────
@@ -239,7 +241,8 @@ except AttributeError:
 
 
 # ── QClipboard ───────────────────────────────────────────────────────────────
-from qgis.PyQt.QtGui import QClipboard
+from qgis.PyQt.QtGui import QClipboard, QFont
+from qgis.PyQt.QtWidgets import QPlainTextEdit
 
 try:
     # Qt 6 / PyQt6 — scoped enum
@@ -247,6 +250,24 @@ try:
 except AttributeError:
     # Qt 5 / PyQt5 — flat enum
     CLIPBOARD_MODE = QClipboard.Clipboard  # type: ignore[attr-defined]
+
+
+# ── QFont style hints (monospace) ─────────────────────────────────────────────
+try:
+    # Qt 6 / PyQt6 — scoped enum
+    FONT_MONOSPACE = QFont.StyleHint.Monospace
+except AttributeError:
+    # Qt 5 / PyQt5 — flat enum
+    FONT_MONOSPACE = QFont.Monospace  # type: ignore[attr-defined]
+
+
+# ── QPlainTextEdit line wrap ──────────────────────────────────────────────────
+try:
+    # Qt 6 / PyQt6 — scoped enum
+    PLAINTEXT_NO_WRAP = QPlainTextEdit.LineWrapMode.NoWrap
+except AttributeError:
+    # Qt 5 / PyQt5 — flat enum
+    PLAINTEXT_NO_WRAP = QPlainTextEdit.NoWrap  # type: ignore[attr-defined]
 
 
 # ── QgsMapBoxGlStyleConverter ─────────────────────────────────────────────────

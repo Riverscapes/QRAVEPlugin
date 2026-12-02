@@ -73,7 +73,11 @@ class UploadMultiPartFileTask(QgsTask):
         self.nam = QNetworkAccessManager()
         self.total_size = os.path.getsize(abs_path)
         self.chunk_size = MULTIPART_CHUNK_SIZE
-        self.chunks = math.ceil(self.total_size / self.chunk_size)
+        # max(1, ...) so a zero-byte file still expects the single URL the server
+        # issues for it (`size < MULTIPART_THRESHOLD ? 1 : ...` on the API side).
+        # Without this, an empty file made the chunk/URL check in run() fail and
+        # aborted the whole upload with a nonsense error.
+        self.chunks = max(1, math.ceil(self.total_size / self.chunk_size))
         self.error = None
 
     def cancel(self) -> None:
@@ -232,7 +236,7 @@ class UploadMultiPartFileTask(QgsTask):
 
         # Quick check to make sure our chunk math is right
         if self.chunks != len(self.urls):
-            self.error = f"Number of URLs ({len(self.urls)}) does not match number of chunks ({self.chunks})"
+            self.error = f"Number of URLs ({len(self.urls)}) does not match number of chunks ({self.chunks}) for {self.rel_path} ({self.total_size:,} bytes)"
             return False
 
         # For each URL (1 for single file, many for multipart) upload the chunk
@@ -256,6 +260,9 @@ class UploadQueue(QObject):
     progress_signal = pyqtSignal(str, int, int, int)
     complete_signal = pyqtSignal()
     cancelled_signal = pyqtSignal()
+    # Emitted instead of complete_signal when the queue drained with failures. The
+    # caller MUST NOT finalize the upload in that case (see process_queue).
+    failed_signal = pyqtSignal()
 
     MAX_CONCURRENT_UPLOADS = 4
 
@@ -270,6 +277,10 @@ class UploadQueue(QObject):
         self.active_tasks: list[UploadMultiPartFileTask] = []
         self.completed_tasks: list[UploadMultiPartFileTask] = []
         self.cancelled_tasks: list[UploadMultiPartFileTask] = []
+        # Tasks that failed for a real reason (network error, 4xx/5xx from the
+        # bucket, retries exhausted). Distinct from cancelled_tasks: a cancel is a
+        # deliberate user action, a failure is not.
+        self.failed_tasks: list[UploadMultiPartFileTask] = []
         self._handled_task_ids: set[int] = set()  # guard against double task_finished calls
         self._cancelling: bool = False  # guard against re-entrant cancel_all calls
 
@@ -278,6 +289,7 @@ class UploadQueue(QObject):
         self.active_tasks = []
         self.completed_tasks = []
         self.cancelled_tasks = []
+        self.failed_tasks = []
         self.last_progress = None
         self.cancelled = False
         self.active = True
@@ -366,9 +378,21 @@ class UploadQueue(QObject):
 
             # If the queue is empty and there are no active tasks, we're done
             elif len(self.queue) == 0 and len(self.active_tasks) == 0:
-                self.queue_logger("Queue is empty, stopping", Qgis.Info)
                 self.active = False
-                self.complete_signal.emit()
+                if self.failed_tasks:
+                    # Something failed to upload. Emitting complete_signal here would
+                    # send the caller straight to finalize, which makes the server
+                    # close the multipart uploads and ingest a project that is
+                    # missing files -- reporting either a confusing server-side
+                    # error or, worse, a "successful" project with holes in it.
+                    self.queue_logger(
+                        f"Queue is empty but {len(self.failed_tasks)} file(s) FAILED to upload. Not finalizing; these files must be retried.",
+                        Qgis.Critical,
+                    )
+                    self.failed_signal.emit()
+                else:
+                    self.queue_logger("Queue is empty, stopping", Qgis.Info)
+                    self.complete_signal.emit()
             else:
                 # There are some active tasks but the queue is empty
                 # Nothing to do but wait until the next task finishes and this function is called again
@@ -401,7 +425,7 @@ class UploadQueue(QObject):
             self.queue_logger(f"Error uploading {task.rel_path}: {task.error}", Qgis.Critical, task)
             try:
                 self.active_tasks.remove(task)
-                self.cancelled_tasks.append(task)
+                self.failed_tasks.append(task)
             except ValueError:
                 pass
         else:
