@@ -98,6 +98,14 @@ class TrustStatus:
     # True when REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE was already set by the environment
     # (an IT-managed override, which we must not fight).
     preset: bool = False
+    # Which variable supplied that override ("REQUESTS_CA_BUNDLE"), when it can be told.
+    preset_var: str = ""
+    # Non-empty when the override cannot serve as a CA bundle at all: no such file, a
+    # directory, unreadable, or no certificates in it.  requests then fails on every
+    # call with "Could not find a suitable TLS CA certificate bundle" -- so this is
+    # reported rather than shrugged at, and the plugin still does not touch the
+    # variable (replacing an operator's configuration would be worse than a loud error).
+    preset_error: str = ""
     # Human-readable summary for the plugin log and the diagnostics report.
     detail: str = ""
     # Which readers actually contributed OS certificates ("ssl default paths",
@@ -113,8 +121,12 @@ class TrustStatus:
         """One paragraph a support engineer can read."""
         if self.error:
             return f"Could not build a merged CA bundle ({self.error}); requests is using its default CA list."
+        if self.preset and self.preset_error:
+            variable = self.preset_var or MERGE_ENV_VAR
+            return f"{variable} points at {self.bundle_path}, which cannot be used ({self.preset_error}), so requests will fail on every call until it is corrected or unset."
         if self.preset:
-            return f"REQUESTS_CA_BUNDLE was already set, so the plugin left it untouched: {self.bundle_path}"
+            variable = self.preset_var or MERGE_ENV_VAR
+            return f"{variable} was already set, so the plugin left it untouched: {self.bundle_path}"
         if self.source == "merged":
             issuers = ", ".join(sorted(set(self.added_issuers))[:5]) or "none named"
             return f"requests now trusts certifi's {self.certifi_roots} CA(s) plus {self.os_roots_added} from the operating system trust store ({issuers})."
@@ -162,6 +174,11 @@ def merged_cafile() -> str:
     use, rather than an approximation of it.  An empty string means the merge did
     not happen (preset bundle, or nothing to merge) and ``requests`` is on its own
     default -- certifi.
+
+    A non-empty result is the path requests was pointed at: either the bundle the
+    plugin merged, or the operator's own override.  Check ``status().preset_error``
+    before reporting it, because an override can name a file that cannot be used --
+    in which case requests fails rather than falling back.
     """
     try:
         return status().bundle_path or ""
@@ -191,6 +208,7 @@ def verify_context() -> ssl.SSLContext:
 def _install_uncached() -> TrustStatus:
     """Do the merge. Split out so `install` can cache the result and guard exceptions."""
     preset = os.environ.get(MERGE_ENV_VAR) or os.environ.get("CURL_CA_BUNDLE")
+    preset_var = MERGE_ENV_VAR if os.environ.get(MERGE_ENV_VAR) else ("CURL_CA_BUNDLE" if preset else "")
     try:
         _certifi_path, certifi_pems = _certifi_pems()
         certifi_error = ""
@@ -200,12 +218,18 @@ def _install_uncached() -> TrustStatus:
         # the problem is carried in the returned status instead.
         certifi_pems, certifi_error = [], f"{type(exc).__name__}: {exc}"
     if preset:
+        problem = _preset_problem(preset)
+        detail = f"{preset_var} was already set in the environment, so the plugin did not modify trust configuration."
+        if problem:
+            detail += f" It points at {preset}, which cannot be used ({problem}), so requests will fail on every call until it is corrected or unset."
         return TrustStatus(
             source="preset",
             bundle_path=preset,
             certifi_roots=len(certifi_pems),
             preset=True,
-            detail=f"{MERGE_ENV_VAR} was already set in the environment, so the plugin did not modify trust configuration.",
+            preset_var=preset_var,
+            preset_error=problem,
+            detail=detail,
         )
     if not certifi_pems:
         return _os_only_status(certifi_error)
@@ -295,6 +319,30 @@ def _os_only_status(certifi_error: str) -> TrustStatus:
         os_sources=sources,
         detail=f"{reason}, so requests is pointed at this machine's {len(extra_pems)} operating-system CA(s) alone{from_where}.",
     )
+
+
+def _preset_problem(path: str) -> str:
+    """Why `path` cannot serve as the CA bundle requests was pointed at, or "".
+
+    An override set by IT or by Group Policy is left alone -- but when it names a file
+    that is missing, unreadable, a directory, or empty of certificates, every request
+    fails with ``Could not find a suitable TLS CA certificate bundle``. Retrying does
+    not help and no firewall or proxy change will fix it, so the plugin reports the
+    fact and leaves the variable alone: silently replacing an operator's configuration
+    would hide the misconfiguration instead of surfacing it.
+    """
+    try:
+        if os.path.isdir(path):
+            return "it is a directory, not a PEM file"
+        if not os.path.exists(path):
+            return "there is no such file"
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except Exception as exc:
+        return f"it could not be read ({type(exc).__name__}: {exc})"
+    if "-----BEGIN CERTIFICATE-----" not in text:
+        return "it contains no certificates"
+    return ""
 
 
 def _certifi_pems() -> tuple[str, list[str]]:

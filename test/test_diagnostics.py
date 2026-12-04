@@ -758,6 +758,46 @@ class TestTlsCheckTestsTheListRequestsUses(unittest.TestCase):
         self.assertIn("certifi", described)
         self.assertEqual(make.call_args.kwargs.get("cafile"), __import__("certifi").where())
 
+    def test_an_unreadable_override_is_not_reported_as_a_certifi_fallback(self):
+        """requests does not fall back from a broken override -- it raises.
+
+        Saying "requests falls back to certifi" next to five FAILing API checks would
+        contradict the report's own evidence and hide a one-line configuration fix.
+        """
+        broken = _trust(
+            source="preset",
+            bundle_path="/tmp/not-there.pem",
+            preset=True,
+            preset_var="REQUESTS_CA_BUNDLE",
+            preset_error="there is no such file",
+        )
+        with (
+            mock.patch("src.classes.trust.merged_cafile", return_value="/tmp/not-there.pem"),
+            mock.patch("src.classes.trust.status", return_value=broken),
+            mock.patch("src.classes.diagnostics.ssl.create_default_context") as make,
+        ):
+            _context, described = diagnostics_module._requests_context()
+        self.assertIn("NOT the list requests will use", described)
+        self.assertIn("REQUESTS_CA_BUNDLE", described)
+        self.assertNotEqual(make.call_args.kwargs.get("cafile"), "/tmp/not-there.pem")
+
+    def test_a_valid_override_is_not_described_as_a_merged_bundle(self):
+        """An env-supplied file was never merged by the plugin; say what it is."""
+        preset = _trust(
+            source="preset",
+            bundle_path="/etc/cacert.pem",
+            preset=True,
+            preset_var="REQUESTS_CA_BUNDLE",
+        )
+        with (
+            mock.patch("src.classes.trust.merged_cafile", return_value="/etc/cacert.pem"),
+            mock.patch("src.classes.trust.status", return_value=preset),
+            mock.patch("src.classes.diagnostics.ssl.create_default_context"),
+        ):
+            _context, described = diagnostics_module._requests_context()
+        self.assertIn("REQUESTS_CA_BUNDLE points at", described)
+        self.assertNotIn("merged", described)
+
     def test_a_verification_failure_never_claims_the_os_store_was_tried(self):
         runner = _make_runner()
         failure = ssl.SSLCertVerificationError("certificate verify failed: self-signed certificate in certificate chain")
@@ -918,6 +958,14 @@ class TestCaBundleProbe(unittest.TestCase):
         self.assertEqual(check.status, PASS)
         self.assertIn("/etc/cacert.pem", check.detail)
 
+    def test_an_unreadable_bundle_is_not_shown_as_a_root_count(self):
+        """A "-1 roots, -1 bytes" line left the reader to guess whether that mattered."""
+        with mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "/tmp/not-there.pem"}):
+            line = diagnostics_module._certifi_line()
+        self.assertIn("UNREADABLE", line)
+        self.assertIn("/tmp/not-there.pem", line)
+        self.assertNotIn("-1 roots", line)
+
     def test_unknown_age_is_a_skip_not_a_false_alarm(self):
         with mock.patch("src.classes.diagnostics._certifi_age_months", return_value=None):
             self.assertEqual(_make_runner().ca_bundle_check().status, SKIP)
@@ -985,6 +1033,30 @@ class TestTrustStoreProbe(unittest.TestCase):
             check = _make_runner().trust_store_check()
         self.assertEqual(check.status, PASS)
         self.assertIn("already set by the environment", check.detail)
+
+    def test_an_override_that_cannot_be_read_fails_the_check(self):
+        """The one cause of this report's failures that the client can fix alone.
+
+        A preset REQUESTS_CA_BUNDLE naming a missing file makes requests raise on every
+        call while DNS and the raw TLS checks pass, so blaming the network would send
+        the reader -- and their IT department -- after the wrong problem.
+        """
+        status = _trust(
+            source="preset",
+            bundle_path="/tmp/not-there.pem",
+            preset=True,
+            preset_var="REQUESTS_CA_BUNDLE",
+            preset_error="there is no such file",
+        )
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("REQUESTS_CA_BUNDLE", check.detail)
+        self.assertIn("/tmp/not-there.pem", check.detail)
+        self.assertIn("there is no such file", check.detail)
+        self.assertIn("Could not find a suitable TLS CA certificate bundle", check.advice)
+        self.assertIn("configuration fault, not a", check.advice)
+        self.assertIn("remove it", check.advice)
 
     def test_certifi_only_and_public_issuers_is_merely_informational(self):
         # On a machine with no interception there is simply nothing to merge: that is
@@ -1103,6 +1175,30 @@ class TestDiagnosis(unittest.TestCase):
         runner._ssl_failures.append("POST https://api.data.riverscapes.net/: SSLError: certificate verify failed")
         runner.trust = _trust(source="certifi-only", certifi_roots=136)
         self.assertEqual(runner._build_diagnosis(), "")
+
+    def test_a_broken_override_is_named_as_the_likely_cause(self):
+        """No interception involved: a preset that cannot be read breaks the API alone."""
+        runner = _make_runner()
+        runner.trust = _trust(
+            source="preset",
+            bundle_path="/tmp/not-there.pem",
+            preset=True,
+            preset_var="REQUESTS_CA_BUNDLE",
+            preset_error="there is no such file",
+        )
+        text = runner._build_diagnosis()
+        self.assertIn("REQUESTS_CA_BUNDLE", text)
+        self.assertIn("/tmp/not-there.pem", text)
+        self.assertNotIn("TLS interception", text)
+        self.assertIn("correct REQUESTS_CA_BUNDLE", text)
+
+    def test_the_broken_override_leads_the_headline(self):
+        report = DiagnosticsReport()
+        runner = _make_runner()
+        runner.trust = _trust(source="preset", preset=True, preset_var="REQUESTS_CA_BUNDLE", bundle_path="/tmp/x.pem", preset_error="there is no such file")
+        report.diagnosis = runner._build_diagnosis()
+        report.checks = [Check("Python trust store", FAIL, "every request fails")]
+        self.assertIn("REQUESTS_CA_BUNDLE", report.headline())
 
     def test_the_report_renders_it_above_the_environment(self):
         report, _, text = self._intercepted()

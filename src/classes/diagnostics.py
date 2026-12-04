@@ -498,11 +498,33 @@ class DiagnosticsRunner:
                     "underlying error (usually a permissions problem writing the bundle)."
                 ),
             )
+        if status.preset and status.preset_error:
+            # An override that cannot be read is worse than no override: requests prefers
+            # it over every other list and raises on every call, so the API checks above
+            # fail while DNS and the raw TLS checks pass -- the exact confusing split this
+            # tool exists to explain. Naming it here is the whole fix for that reader.
+            variable = status.preset_var or MERGE_ENV_VAR
+            return Check(
+                name,
+                FAIL,
+                f"{variable} points at {status.bundle_path}, which cannot be used ({status.preset_error}), so every request fails",
+                evidence=evidence,
+                advice=(
+                    f"{variable} is set outside the plugin (Group Policy, or a user environment variable on\n"
+                    "Windows) and requests uses it in preference to any other CA list -- including the merge this\n"
+                    f"plugin would otherwise do. Because {status.bundle_path} cannot be used, requests raises\n"
+                    "'Could not find a suitable TLS CA certificate bundle' on every call, which is why the API checks\n"
+                    "above fail even though DNS and the raw TLS checks pass. That is a configuration fault, not a\n"
+                    "network one: no proxy, firewall or certificate change on this machine will fix it.\n"
+                    f"Fix: correct {variable} so it points at a readable PEM bundle, or remove it -- then the plugin's\n"
+                    "operating-system trust merge takes effect and this check will show it on the next run."
+                ),
+            )
         if status.preset:
             return Check(
                 name,
                 PASS,
-                f"{MERGE_ENV_VAR} is already set by the environment, so trust is managed externally",
+                f"{status.preset_var or MERGE_ENV_VAR} is already set by the environment, so trust is managed externally",
                 evidence=evidence,
             )
         if status.source == "merged":
@@ -1269,6 +1291,24 @@ class DiagnosticsRunner:
         reading sixteen checks to work it out -- and gives them something to forward
         to their IT department.
         """
+        status = self.trust or trust_status()
+        if status.preset and status.preset_error:
+            # Checked before the interception story: a preset that cannot be read breaks
+            # every API call by itself, and it is the one cause of this report's failures
+            # that the client can fix without their IT department.
+            variable = status.preset_var or MERGE_ENV_VAR
+            return "\n".join(
+                [
+                    f"TLS/CA configuration: {variable} points at '{status.bundle_path}', which cannot be used, so every API call fails.",
+                    "That variable is set outside the plugin and requests prefers it over any other CA list, so DNS and the",
+                    "raw TLS checks pass while the plugin itself cannot reach the Data Exchange. Nothing about the network,",
+                    "the proxy or a firewall explains it: requests never gets as far as the handshake.",
+                    "",
+                    f"Fixes, best first: (1) correct {variable} so it points at a readable PEM bundle, or remove it -- the",
+                    "plugin then merges this machine's operating system trust store instead; (2) re-run this tool and confirm",
+                    "the 'Python trust store' check passes.",
+                ]
+            )
         if not self._ssl_failures or not self._non_public_issuers:
             return ""
         hosts = sorted(self._non_public_issuers)
@@ -1280,7 +1320,6 @@ class DiagnosticsRunner:
         if self._qt_reached_server:
             lines.append("The QGIS/Qt stack reached the same host successfully, so the network path is open: the browser")
             lines.append("and QGIS work while the plugin cannot log in. Only Python's certificate list is wrong.")
-        status = self.trust or trust_status()
         if status.source == "merged":
             lines.append(f"The plugin merged {status.os_roots_added} operating-system CA(s) into the {status.certifi_roots} in certifi and the")
             lines.append("certificates above still failed, so this CA is in neither list: it must be installed on this")
@@ -1341,33 +1380,53 @@ def _qt_system_ca_count() -> int | None:
         return None
 
 
+def _certifi_context() -> tuple[ssl.SSLContext, str]:
+    """A context verifying with certifi's list -- what requests uses with no bundle set.
+
+    Preferred over a bare ``create_default_context()``, which on Windows/Linux reads a
+    *different* store than requests does.
+    """
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where()), "certifi's CA list"
+    except Exception:
+        return ssl.create_default_context(), "Python's default CA sources"
+
+
 def _requests_context() -> tuple[ssl.SSLContext, str]:
     """The SSLContext `requests` will verify with, plus a description of it.
 
     The description is used verbatim in check results, so it has to stay true on every
     platform -- in particular it must not call a bare ``create_default_context()`` "the
-    operating system trust store", which is only true on Windows and Linux.
+    operating system trust store", which is only true on Windows and Linux, and it must
+    not claim requests will fall back to certifi when the operator's override is broken:
+    in that state requests raises on every call, so any check result saying otherwise
+    would contradict the API checks printed above it.
     """
     try:
         from .trust import merged_cafile
+        from .trust import status as trust_status
 
         cafile = merged_cafile()
+        status = trust_status()
     except Exception:
-        cafile = ""
+        cafile, status = "", None
+    preset = bool(getattr(status, "preset", False))
+    variable = getattr(status, "preset_var", "") or MERGE_ENV_VAR
+    if preset and getattr(status, "preset_error", ""):
+        # Still verify with certifi, so interception stays detectable on this machine,
+        # but the label has to say this is not the list requests will use.
+        context, _ = _certifi_context()
+        return context, f"certifi's CA list, NOT the list requests will use: {variable} points at {cafile}, which cannot be read"
     if cafile:
         try:
-            return ssl.create_default_context(cafile=cafile), f"the merged CA bundle requests uses ({cafile})"
+            label = f"the CA bundle {variable} points at ({cafile})" if preset else f"the merged CA bundle requests uses ({cafile})"
+            return ssl.create_default_context(cafile=cafile), label
         except Exception:
             pass
-    # No merge: requests falls back to certifi, so verify with certifi's list rather
-    # than with create_default_context(), which on Windows/Linux reads a *different*
-    # store than requests does.
-    try:
-        import certifi
-
-        return ssl.create_default_context(cafile=certifi.where()), "certifi's CA list, which requests falls back to when there is no merged bundle"
-    except Exception:
-        return ssl.create_default_context(), "Python's default CA sources"
+    context, _ = _certifi_context()
+    return context, "certifi's CA list, which requests falls back to when there is no merged bundle"
 
 
 def _default_context() -> tuple[ssl.SSLContext, str]:
@@ -1422,6 +1481,11 @@ def _certifi_line() -> str:
         size = os.path.getsize(path) if os.path.exists(path) else -1
         var = "REQUESTS_CA_BUNDLE" if os.environ.get("REQUESTS_CA_BUNDLE") else "CURL_CA_BUNDLE"
         source = f"{var} override" if override else f"certifi {certifi.__version__}"
+        if count <= 0 or size < 0:
+            # An override naming a file that cannot be read is not a CA list at all, and
+            # requests raises "Could not find a suitable TLS CA certificate bundle" on
+            # every call. Printing "-1 roots, -1 bytes" here left the reader to guess.
+            return f"{source} -> {path} (UNREADABLE: requests cannot use this file -- every call will fail)"
         return f"{source} -> {path} ({count} roots, {size} bytes)"
     except Exception as exc:
         return f"(could not load certifi: {exc})"

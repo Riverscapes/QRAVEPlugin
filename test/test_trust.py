@@ -146,6 +146,52 @@ class TestMergeWithTheRealTrustStore(TrustTestCase):
         self.assertEqual(status.bundle_path, preset)
         self.assertEqual(os.listdir(self._dir), ["it-managed.pem"])
 
+    def test_an_override_that_cannot_be_read_is_reported_not_used(self):
+        """A broken override is worse than none: requests fails on every call.
+
+        The plugin must not replace it (that would hide the misconfiguration) and must
+        not stay silent either -- naming it is what turns a support ticket about the
+        network into a one-line fix for the user.
+        """
+        missing = os.path.join(self._dir, "not-there.pem")
+        with mock.patch.dict(os.environ, {trust.MERGE_ENV_VAR: missing}):
+            status = trust.install(force=True)
+            self.assertEqual(os.environ[trust.MERGE_ENV_VAR], missing)
+        self.assertTrue(status.preset)
+        self.assertEqual(status.preset_var, trust.MERGE_ENV_VAR)
+        self.assertEqual(status.preset_error, "there is no such file")
+        self.assertIn("cannot be used", status.describe())
+        self.assertIn(missing, status.describe())
+        self.assertEqual(os.listdir(self._dir), [])
+
+    def test_a_directory_or_a_certificateless_file_is_reported_too(self):
+        empty = os.path.join(self._dir, "empty.pem")
+        with open(empty, "w", encoding="utf-8") as handle:
+            handle.write("not a certificate\n")
+        for path, expected in ((self._dir, "directory"), (empty, "no certificates")):
+            with mock.patch.dict(os.environ, {trust.MERGE_ENV_VAR: path}):
+                status = trust.install(force=True)
+            self.assertIn(expected, status.preset_error, path)
+
+    def test_a_readable_override_is_not_flagged(self):
+        """A usable bundle is the common case and must stay quiet."""
+        path = os.path.join(self._dir, "it-managed.pem")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(trust._certifi_pems()[1][0])
+        with mock.patch.dict(os.environ, {trust.MERGE_ENV_VAR: path}):
+            status = trust.install(force=True)
+        self.assertEqual(status.preset_error, "")
+        self.assertIn("left it untouched", status.describe())
+
+    def test_the_curl_variable_is_named_when_it_is_the_one_set(self):
+        """Naming the wrong variable would send the reader to the wrong place."""
+        missing = os.path.join(self._dir, "not-there.pem")
+        with mock.patch.dict(os.environ, {"CURL_CA_BUNDLE": missing}):
+            status = trust.install(force=True)
+        self.assertEqual(status.preset_var, "CURL_CA_BUNDLE")
+        self.assertEqual(status.preset_error, "there is no such file")
+        self.assertIn("CURL_CA_BUNDLE", status.describe())
+
     def test_the_result_is_cached_but_force_rebuilds(self):
         first = trust.install(force=True)
         self.assertIs(trust.install(), first)
