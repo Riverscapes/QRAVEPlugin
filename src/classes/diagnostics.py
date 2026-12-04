@@ -43,6 +43,9 @@ import urllib.parse
 import requests
 
 from .settings import CONSTANTS
+from .trust import MERGE_ENV_VAR, TrustStatus, describe_tls_failure, is_cert_verification_error
+from .trust import install as install_trust
+from .trust import status as trust_status
 
 # ── Check statuses ────────────────────────────────────────────────────────────
 PASS = "PASS"
@@ -61,6 +64,9 @@ REQUEST_TIMEOUT = 10
 # A CA list older than this is worth flagging in the report: busy CAs rotate their
 # intermediates, and a bundle published before the rotation cannot verify the result.
 CA_BUNDLE_STALE_MONTHS = 24
+
+# How many added CA names to list in the trust-store check before summarising the rest.
+MAX_LISTED_ISSUERS = 6
 
 API_URI = (CONSTANTS.get("DE_API_URL") or "https://api.data.riverscapes.net").rstrip("/")
 AUTH_DOMAIN = CONSTANTS["DE_API_AUTH"]["domain"]
@@ -151,6 +157,10 @@ class DiagnosticsReport:
     started: datetime.datetime = field(default_factory=datetime.datetime.now)
     finished: datetime.datetime | None = None
     extra_url: str = ""
+    # One-sentence conclusion drawn from the checks together, when the evidence lines
+    # up (e.g. TLS interception + Python-only trust failure). Rendered prominently
+    # because it is the thing a client needs to forward to their IT department.
+    diagnosis: str = ""
 
     def counts(self) -> dict[str, int]:
         """Return the number of checks in each status."""
@@ -164,7 +174,12 @@ class DiagnosticsReport:
         counts = self.counts()
         problems = counts[FAIL] + counts[WARN]
         if counts[FAIL]:
-            return f"{counts[FAIL]} check(s) FAILED, {counts[WARN]} warning(s) -- see the report below."
+            base = f"{counts[FAIL]} check(s) FAILED, {counts[WARN]} warning(s)"
+            # When the report has drawn a conclusion, lead with it: in the dialog this
+            # line is often all anybody reads.
+            if self.diagnosis:
+                return f"{base} -- {self.diagnosis.splitlines()[0]}"
+            return f"{base} -- see the report below."
         if problems:
             return f"No hard failures, but {counts[WARN]} warning(s) -- see the report below."
         return f"All {counts[PASS]} connection check(s) passed."
@@ -186,6 +201,12 @@ class DiagnosticsReport:
         if self.finished is not None:
             lines.append(f"Duration  : {(self.finished - self.started).total_seconds():.1f}s")
         lines.append("")
+
+        if self.diagnosis:
+            lines.append("-- LIKELY CAUSE " + "-" * max(0, width - 15))
+            for part in self.diagnosis.splitlines():
+                lines.append(part)
+            lines.append("")
 
         lines.append("-- ENVIRONMENT " + "-" * max(0, width - 14))
         key_width = max([len(k) for k, _ in self.environment] + [12]) + 1
@@ -264,10 +285,24 @@ class DiagnosticsRunner:
         self.cancel_check = cancel_check or (lambda: False)
         self.checks: list[Check] = []
         self._environment: list[tuple[str, str]] = []
+        # Signals collected while probing, used to build the diagnosis at the end:
+        # hosts whose certificate came from a non-public CA, requests-level TLS
+        # failures, and whether Qt got through to the same host.
+        self._non_public_issuers: dict[str, str] = {}
+        self._ssl_failures: list[str] = []
+        self._qt_reached_server: bool | None = None
+        # Body of a 407 (proxy authentication required) response, if one is ever seen.
+        self._proxy_auth_body: str | None = None
+        self.trust: TrustStatus | None = None
 
     # ── plumbing ─────────────────────────────────────────────────────────────
     def _emit(self, check: Check) -> Check:
         """Record a check, notify the caller and return it."""
+        # A proxy that wants credentials answers *every* request with 407, so the same
+        # cause shows up in whichever check got there first. Name it wherever it appears
+        # instead of hoping the reader connects the dots.
+        if self._proxy_auth_body is not None and check.status != PASS and "proxy answered" not in check.advice:
+            check.advice = (check.advice + "\n\n" if check.advice else "") + self._proxy_auth_advice(407, self._proxy_auth_body)
         self.checks.append(check)
         if self.log is not None:
             try:
@@ -374,14 +409,39 @@ class DiagnosticsRunner:
         name = "CA bundle freshness"
         age = _certifi_age_months()
         bundle = _certifi_line()
+        status = trust_status()
         overrides = {var: os.environ.get(var) for var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE") if os.environ.get(var)}
-        evidence = [bundle, f"age = {age:.0f} months ({age / 12:.1f} years)" if age is not None else "age = unknown"]
+        evidence = [f"bundle in use = {bundle}", f"certifi list age = {age:.0f} months ({age / 12:.1f} years)" if age is not None else "certifi list age = unknown"]
         evidence += [f"{var} = {value}" for var, value in overrides.items()]
         if age is None:
             return Check(name, SKIP, "Could not determine the CA bundle's age (the certifi version is not date-based)", evidence=evidence)
-        if overrides:
+        if status.preset:
+            # An environment override means requests reads somebody else's file, so the
+            # age of certifi's bundled list is irrelevant here.  (When the plugin does
+            # the merging itself the age still matters: the merged bundle IS certifi
+            # plus the operating system store.)
             configured = ", ".join(f"{var}={value}" for var, value in overrides.items())
             return Check(name, PASS, f"An override is configured ({configured}), so requests does not use the bundled list", evidence=evidence)
+        if age > CA_BUNDLE_STALE_MONTHS and status.source in ("merged", "os-only"):
+            # The merge is the answer to exactly this problem: the stale part is certifi,
+            # and the fresh part is every CA the machine itself trusts.  Reporting the
+            # age as a warning on a configuration that already compensates for it would
+            # send the reader chasing a solved problem -- so state the residual risk
+            # instead.  Seen for real: QGIS 3.42 ships certifi 2020.04.05.1, i.e. ~80
+            # months old, on every platform.
+            return Check(
+                name,
+                INFO,
+                f"Bundled certifi is {age:.0f} months old, but requests is using the merged bundle, which adds {status.os_roots_added} current operating-system CA(s)",
+                evidence=[*evidence, f"bundle requests uses = {status.bundle_path}", f"OS CAs merged in = {status.os_roots_added}"],
+                advice=(
+                    "The list QGIS or the plugin ships is old, which on its own is a common cause of 'certificate\n"
+                    "verify failed'. Here it no longer decides the outcome, because the plugin merges this machine's\n"
+                    "own trust store into the bundle requests verifies against -- so a CA that post-dates the old list\n"
+                    "is still trusted as long as the machine trusts it. The residual risk is only a CA that is in\n"
+                    "neither list."
+                ),
+            )
         if age > CA_BUNDLE_STALE_MONTHS:
             return Check(
                 name,
@@ -391,14 +451,127 @@ class DiagnosticsRunner:
                 advice=(
                     "Not a fault by itself, but if any TLS check above reports 'certificate verify failed' this is\n"
                     "the likely cause: a certificate authority that signed the Data Exchange certificate after this\n"
-                    "list was published is not trusted by it. QGIS ships its own certifi inside its application\n"
-                    "bundle, so updating QGIS is one fix. Alternatively point requests at a newer list by setting\n"
-                    "REQUESTS_CA_BUNDLE to a current cacert.pem before launching QGIS. Note that SSL_CERT_FILE and\n"
-                    "SSL_CERT_DIR -- which QGIS sets for its own use -- are IGNORED by requests/certifi, so setting\n"
-                    "those is not a workaround here."
+                    "list was published is not in it. The list ships inside QGIS or the plugin bundle, so updating\n"
+                    "that is the fix. Setting SSL_CERT_FILE or SSL_CERT_DIR would NOT help: requests/certifi ignores\n"
+                    "both (QGIS sets them for its own use). Setting REQUESTS_CA_BUNDLE to a fresh cacert.pem is also\n"
+                    "not advised where the 'Python trust store' check shows a merged bundle, because it would replace\n"
+                    "that bundle and with it the operating system CAs this machine needs."
                 ),
             )
         return Check(name, PASS, f"The CA list is {age:.0f} months old", evidence=evidence)
+
+    def trust_store_check(self) -> Check:
+        """Report which CA list `requests` verifies against, and whether the OS store is in it.
+
+        This is the check that explains a client whose browser and QGIS reach the Data
+        Exchange while the plugin cannot: `requests` validates against certifi's bundled
+        list and ignores the operating system trust store, so a TLS-inspection CA that
+        the machine already trusts is invisible to Python.  The plugin merges the two at
+        startup; this reports whether that merge happened and what it added.
+        """
+        name = "Python trust store"
+        status = self.trust or trust_status()
+        evidence = [
+            f"source         = {status.source}",
+            f"bundle in use  = {status.bundle_path or '(requests default: certifi)'}",
+            f"certifi roots  = {status.certifi_roots}",
+            f"OS roots added = {status.os_roots_added}",
+        ]
+        if status.os_sources:
+            evidence.append(f"OS store read from = {', '.join(status.os_sources)}")
+        if status.error:
+            evidence.append(f"error          = {status.error}")
+        for issuer in status.added_issuers[:MAX_LISTED_ISSUERS]:
+            evidence.append(f"added issuer   = {issuer}")
+        if len(status.added_issuers) > MAX_LISTED_ISSUERS:
+            evidence.append(f"added issuer   = ... and {len(status.added_issuers) - MAX_LISTED_ISSUERS} more")
+
+        if status.error:
+            return Check(
+                name,
+                WARN,
+                f"Could not merge the operating system trust store: {status.error}",
+                evidence=evidence,
+                advice=(
+                    "requests therefore verifies against certifi's bundled list only. If any check above reports\n"
+                    "'certificate verify failed', that is why. See the detail in this check's evidence for the\n"
+                    "underlying error (usually a permissions problem writing the bundle)."
+                ),
+            )
+        if status.preset:
+            return Check(
+                name,
+                PASS,
+                f"{MERGE_ENV_VAR} is already set by the environment, so trust is managed externally",
+                evidence=evidence,
+            )
+        if status.source == "merged":
+            return Check(
+                name,
+                PASS,
+                f"requests trusts certifi's {status.certifi_roots} CA(s) plus {status.os_roots_added} from the operating system",
+                evidence=evidence,
+            )
+        if status.source == "os-only":
+            # No certifi on this machine; the plugin installed an operating-system-only
+            # bundle.  The OS store is the only CA list requests has, so an internal CA
+            # still resolves if the machine trusts it -- but there is no public fallback.
+            return Check(
+                name,
+                INFO,
+                f"certifi is unreadable here, so requests is pointed at this machine's {status.os_roots_added} operating-system CA(s) alone",
+                evidence=evidence,
+                advice=(
+                    "This build of QGIS ships no readable certifi list. The plugin substituted the operating system's\n"
+                    "own CA store, which is what a browser on this machine uses, so TLS should still work -- but if a\n"
+                    "TLS check above fails, the CA in question is in neither certifi nor this machine's store."
+                ),
+            )
+        if status.source == "certifi-only":
+            detail = f"The operating system trust store added nothing to certifi's {status.certifi_roots} CA(s), so requests is unchanged"
+            if self._non_public_issuers:
+                return Check(
+                    name,
+                    WARN,
+                    detail + ", yet the server certificate is from a non-public CA",
+                    evidence=evidence,
+                    advice=self._no_extra_roots_advice(status),
+                )
+            return Check(name, INFO, detail, evidence=evidence)
+        return Check(
+            name,
+            WARN,
+            "Could not read certifi's CA bundle, so trust could not be checked",
+            evidence=evidence,
+            advice="Reinstall the plugin: its bundled certifi is unreadable, and requests has no CA list it can rely on.",
+        )
+
+    def _no_extra_roots_advice(self, status: TrustStatus) -> str:
+        """What to do when the server's CA is not in either CA list.
+
+        The two readings of "certifi-only" are very different, so they must not share
+        a sentence: either the machine genuinely does not trust the CA (nothing the
+        plugin can do), or the plugin's reader found nothing where this platform keeps
+        its roots (in which case a root may well be there, and the workaround is to
+        point requests at it by hand).
+        """
+        if not status.os_sources:
+            return (
+                "The certificate used for the Data Exchange is signed by a CA that is not in certifi's list, and\n"
+                "the plugin found no certificates at all in this platform's trust store -- so it cannot tell whether\n"
+                "the CA is installed. On macOS roots live in the Keychain (which the plugin reads); elsewhere they\n"
+                "live in the OpenSSL default paths. If the CA IS installed on this machine, ask IT for its PEM file\n"
+                "and point requests at it before launching QGIS:\n"
+                f"    {MERGE_ENV_VAR}=/path/to/corporate-root.pem\n"
+                "Otherwise the CA has to be installed here (ask IT for the TLS-inspection root), or the Data\n"
+                "Exchange hosts have to be exempted from inspection."
+            )
+        return (
+            "The certificate used for the Data Exchange is signed by a CA that is in NEITHER certifi's list NOR\n"
+            "this machine's operating system trust store, so no configuration of the plugin can make Python trust\n"
+            "it. The CA has to be installed on this machine (ask IT for the TLS-inspection root) or the Data\n"
+            "Exchange hosts have to be exempted from inspection."
+        )
 
     def proxy_check(self) -> Check:
         """Report the proxy configuration the two HTTP stacks will actually use.
@@ -432,6 +605,37 @@ class DiagnosticsRunner:
             )
             if status == WARN
             else "",
+        )
+
+    def _proxy_in_effect(self) -> str:
+        """Describe the proxy a *direct socket* would have to bypass, or '' if none.
+
+        The raw-socket checks (DNS, TLS, S3 egress, extra URL) connect straight out, on
+        purpose: that is what the plugin's TLS and upload paths do.  On a network where
+        the only way out is a proxy, those checks fail while the plugin works, so every
+        failure they report has to say so.
+        """
+        for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+            value = os.environ.get(var)
+            if value:
+                return f"{var}={value}"
+        # Reuse the QGIS settings reader the proxy check uses, so there is one
+        # definition of "a proxy is configured" rather than two that can disagree.
+        lines = {line.split(" = ", 1)[0]: line.split(" = ", 1)[1] for line in self._qgis_proxy_lines() if " = " in line}
+        if lines.get("proxyEnabled") in ("True", "true"):
+            host, port = lines.get("proxyHost", ""), lines.get("proxyPort", "")
+            return f"QGIS proxy settings ({host}:{port})" if host else "QGIS proxy settings"
+        return ""
+
+    def _direct_probe_note(self) -> str:
+        """The caveat to append to a failed direct-socket check, or ''."""
+        proxy = self._proxy_in_effect()
+        if not proxy:
+            return ""
+        return (
+            f"\n\nNOTE: a proxy is configured ({proxy}), and this check connects directly. On a network where the\n"
+            "only route out is the proxy, a failure here is expected and harmless -- the HTTP checks below go\n"
+            "through the configured proxy and are the meaningful ones."
         )
 
     def _qgis_proxy_lines(self) -> list[str]:
@@ -469,41 +673,70 @@ class DiagnosticsRunner:
                 f"DNS: {host}",
                 FAIL,
                 f"Could not resolve {host}: {exc}",
-                advice=(f"DNS resolution for {host} failed. That is usually a VPN/proxy that is down, or a DNS filter\nthat blocks the domain outright. Check that the browser can open the same host."),
+                advice=(f"DNS resolution for {host} failed. That is usually a VPN/proxy that is down, or a DNS filter\nthat blocks the domain outright. Check that the browser can open the same host.") + self._direct_probe_note(),
             )
         elapsed = int((datetime.datetime.now() - started).total_seconds() * 1000)
         return Check(f"DNS: {host}", PASS, f"{host} -> {', '.join(addresses)}", duration_ms=elapsed)
 
     def tls_check(self, host: str) -> Check:
-        """Hand-shake with the host and report the certificate chain's issuer.
+        """Hand-shake with the host using the CA list ``requests`` will really use.
 
-        Python's own TLS stack with the platform trust store disabled is used here
-        (``create_default_context``) so that a verification failure shows up as
-        itself rather than being hidden.
+        Deliberately *not* a bare ``ssl.create_default_context()``: on macOS that
+        context omits the Keychain roots, so it would report a verification failure for
+        a host the plugin can in fact reach -- and would send the reader to the wrong
+        problem.  When that bare context succeeds where the plugin's does not, the
+        difference is itself the finding, and it is reported as such.
         """
         started = datetime.datetime.now()
-        context = ssl.create_default_context()
-        try:
-            with socket.create_connection((host, 443), timeout=REQUEST_TIMEOUT) as raw:
-                with context.wrap_socket(raw, server_hostname=host) as tls:
-                    cert = tls.getpeercert() or {}
-                    protocol = tls.version()
-                    cipher = tls.cipher()[0] if tls.cipher() else "?"
-        except ssl.SSLError as exc:
+        context, described = _requests_context()
+        cert, protocol, cipher, error = self._handshake(host, context)
+        if error is not None and is_cert_verification_error(error):
+            # requests will refuse this host. Say exactly which list refused it, and
+            # whether a plain Python would have got further.
+            bare, bare_description = _default_context()
+            _cert, _protocol, _cipher, bare_error = self._handshake(host, bare)
+            self._record_ssl_failure(f"TLS {host}:443", error)
+            if bare_error is None:
+                return Check(
+                    f"TLS: {host}",
+                    FAIL,
+                    f"{described} rejects this host, although {bare_description} accepts it",
+                    evidence=[
+                        f"with {described}: {error}",
+                        f"with {bare_description}: connected",
+                    ],
+                    duration_ms=int((datetime.datetime.now() - started).total_seconds() * 1000),
+                    advice=(
+                        "The certificate chain IS trusted by the CA list this machine's operating system exposes to\n"
+                        "Python, so the machine is fine and the network is the reason: `requests` is verifying against a\n"
+                        "different list. The plugin merges the two lists at startup, so this means the merge did not\n"
+                        "happen or did not pick this CA up -- check the 'Python trust store' check above. Setting\n"
+                        f"    {MERGE_ENV_VAR}=/path/to/corporate-root.pem\n"
+                        "before launching QGIS is the manual equivalent, and always works."
+                    ),
+                )
             return Check(
                 f"TLS: {host}",
                 FAIL,
-                f"TLS handshake/verification failed: {exc}",
-                advice=(
-                    "Python could not verify the certificate chain presented by the server. On a corporate network\n"
-                    "this is almost always TLS interception (Zscaler/Netskope/Palo Alto re-signing traffic) or a\n"
-                    "missing internal root CA. Browsers and QGIS can be configured to accept it; the plugin's\n"
-                    "`requests` calls use the bundled `certifi` list and cannot. This alone will break login, the\n"
-                    "profile lookup, validation and finalize."
+                f"TLS handshake/verification failed with {described}: {error}",
+                evidence=[
+                    f"with {described}: {error}",
+                    f"with {bare_description}: {bare_error}",
+                ],
+                duration_ms=int((datetime.datetime.now() - started).total_seconds() * 1000),
+                advice=(describe_tls_failure(error) or "Python could not verify the certificate chain presented by the server.")
+                + (
+                    "\n\nNeither CA list on this machine accepts the chain: not certifi, not the operating system\n"
+                    "store the plugin merged in, and not Python's own default sources either (the second line above\n"
+                    "shows the same failure). So the CA is not installed here at all -- or, on macOS, it is in a\n"
+                    "*user* keychain, which the plugin does not read (the 'Python trust store' check names the stores\n"
+                    "it read). Either get the CA installed on this machine, or ask for the Data Exchange hosts to be\n"
+                    "exempted from TLS inspection." + self._direct_probe_note()
                 ),
             )
-        except Exception as exc:
-            return Check(f"TLS: {host}", FAIL, f"Could not connect to {host}:443 -- {exc}")
+
+        if error is not None:
+            return Check(f"TLS: {host}", FAIL, f"Could not connect to {host}:443 -- {error}", advice=self._direct_probe_note().strip() or "")
 
         issuer = _rdn_to_dict(cert.get("issuer"))
         subject = _rdn_to_dict(cert.get("subject"))
@@ -515,24 +748,36 @@ class DiagnosticsRunner:
             f"issuer   = {issuer_name} / {issuer_cn}",
             f"valid    = {cert.get('notBefore', '?')} .. {cert.get('notAfter', '?')}",
             f"altNames = {', '.join(sorted({n for kind, n in cert.get('subjectAltName', ()) if kind == 'DNS'}))[:200]}",
+            f"verified with = {described}",
         ]
         intercepted = not any(hint in issuer_name.lower() or hint in issuer_cn.lower() for hint in PUBLIC_ISSUER_HINTS)
         elapsed = int((datetime.datetime.now() - started).total_seconds() * 1000)
         if intercepted:
-            evidence.append("NOTE: the issuer is not a well-known public CA -- if this machine is on a corporate network, TLS interception is likely.")
+            self._non_public_issuers[host] = f"{issuer_name} / {issuer_cn}"
             return Check(
                 f"TLS: {host}",
                 WARN,
                 f"Connected ({protocol}) but the chain is issued by '{issuer_name} / {issuer_cn}', which is not a public CA",
-                evidence=evidence,
+                evidence=[*evidence, "NOTE: the issuer is not a well-known public CA -- if this machine is on a corporate network, TLS interception is likely."],
                 duration_ms=elapsed,
                 advice=(
-                    "The certificate is signed by something other than a public CA, which is the signature of a\n"
-                    "TLS-inspecting proxy. Python's `requests` (used for every plugin API call) trusts only the\n"
-                    "bundled `certifi` list, so anything the proxy re-signs will fail with 'certificate verify failed'."
+                    "This connection SUCCEEDED, so the plugin can reach this host right now: the chain is accepted by\n"
+                    f"{described}. That list is built at startup from certifi plus this machine's trust store, so the\n"
+                    "merging is doing its job here. The remaining risk is that the intercepting CA is short-lived (they\n"
+                    "usually rotate every few weeks) and that it is a private CA nobody outside this network trusts --\n"
+                    "if the plugin suddenly starts failing, re-run this report first."
                 ),
             )
         return Check(f"TLS: {host}", PASS, f"TLS {protocol}, chain issued by '{issuer_name} / {issuer_cn}'", evidence=evidence, duration_ms=elapsed)
+
+    def _handshake(self, host: str, context: ssl.SSLContext) -> tuple[dict, str, str, BaseException | None]:
+        """One TLS hand-shake. Returns (peer cert, protocol, cipher, error-or-None)."""
+        try:
+            with socket.create_connection((host, 443), timeout=REQUEST_TIMEOUT) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    return tls.getpeercert() or {}, tls.version() or "?", (tls.cipher()[0] if tls.cipher() else "?"), None
+        except Exception as exc:
+            return {}, "?", "?", exc
 
     def _http(
         self,
@@ -554,7 +799,16 @@ class DiagnosticsRunner:
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=allow_redirects,
             )
+            if response.status_code == 407:
+                # Proxy authentication required: a distinct cause from "unreachable",
+                # and one that `requests` cannot solve from the QGIS settings.
+                self._proxy_auth_body = response.text[:200]
             return response, ""
+        except requests.exceptions.SSLError as exc:
+            # Recorded separately: a run of these against hosts with an internal
+            # issuer is what the diagnosis section is built from.
+            self._record_ssl_failure(f"{method} {url.split('?')[0]}", exc)
+            return None, f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # the whole point is to report these
             return None, f"{type(exc).__name__}: {exc}"
 
@@ -572,11 +826,7 @@ class DiagnosticsRunner:
                 "GraphQL API reachable",
                 FAIL,
                 f"Could not POST to {API_URI} -- {error}",
-                advice=(
-                    "The plugin cannot reach the Data Exchange GraphQL API at all. Compare the 'Qt / QGIS network\n"
-                    "stack' check: if Qt succeeds where Python fails, the cause is TLS interception or the proxy\n"
-                    "configuration (see the proxy check). If both fail, the host is blocked or the network is down."
-                ),
+                advice=self._unreachable_advice(error),
             )
         body = response.text[:300]
         evidence = [f"POST {API_URI}", f"status = {response.status_code}", f"body = {body}"]
@@ -596,6 +846,43 @@ class DiagnosticsRunner:
             advice=("The endpoint answered, but not with a GraphQL response. A 403 here usually means a WAF, proxy or\negress filter is intercepting the request rather than the API rejecting it."),
         )
 
+    def _proxy_auth_advice(self, status: int, body: str) -> str:
+        """Advice when a proxy answers 407 instead of the server.
+
+        Authenticated proxies are the classic "browser works, plugin does not" case on
+        a protected network: Qt and the browser answer the challenge (and on Windows
+        NTLM/Kerberos uses the logged-in user), while `requests` has no credentials to
+        offer unless they are in the proxy URL itself.
+        """
+        return (
+            f"The proxy answered {status} instead of the Data Exchange (body: {body[:120]!r}). The proxy requires\n"
+            "authentication, which `requests` cannot supply from the QGIS proxy settings or the Windows session.\n"
+            "Put the credentials in the environment variables instead, e.g.\n"
+            "    HTTPS_PROXY=http://DOMAIN%5Cuser:password@proxy.example.com:8080\n"
+            "before launching QGIS, or ask IT to allow these hosts without proxy authentication."
+        )
+
+    def _unreachable_advice(self, error: str) -> str:
+        """Advice for a probe that never got a response, keyed on *why* it failed.
+
+        A TLS trust failure has a specific, fixable cause; a timeout or a reset does
+        not, so the two must not share one paragraph.
+        """
+        tls = describe_tls_failure(error)
+        if tls:
+            return tls
+        return (
+            "The plugin cannot reach the Data Exchange API from here. Compare the 'Qt / QGIS network stack'\n"
+            "check: if Qt succeeds where Python fails, the cause is TLS interception or the proxy configuration\n"
+            "(see the proxy check). If both fail, the host is blocked or the network is down."
+        )
+
+    def _record_ssl_failure(self, target: str, exc: BaseException) -> None:
+        """Remember a TLS failure with Python's stack, for the report's diagnosis."""
+        entry = f"{target}: {' '.join(str(exc).split())[:200]}"
+        if entry not in self._ssl_failures:
+            self._ssl_failures.append(entry)
+
     def qt_stack_check(self, url: str) -> Check:
         """Compare the QGIS/Qt network stack with Python's against the same URL.
 
@@ -604,26 +891,35 @@ class DiagnosticsRunner:
         localises the fault precisely.
         """
         name = "Qt / QGIS network stack"
+        # The size of Qt's own CA store is worth reporting on every run, including the
+        # ones where the probe is unavailable: on Linux Qt and the browser read the
+        # distribution's ca-certificates while requests reads certifi, so a missing
+        # package shows up as a large number here beside an empty OS store above.
+        qt_cas = _qt_system_ca_count()
+        ca_evidence = [f"Qt's system CA store = {qt_cas} certificate(s) (Qt reads the macOS Keychain, the Windows ROOT/CA stores, and OpenSSL's paths on Linux)"] if qt_cas is not None else ["Qt's system CA store = (unreadable)"]
         if self.qt_probe is None:
-            return Check(name, SKIP, "Not available in this build")
+            return Check(name, SKIP, "Not available in this build", evidence=ca_evidence)
         result = self.qt_probe(url, REQUEST_TIMEOUT * 1000)
         if result is None:
-            return Check(name, SKIP, "Qt probe did not return (timed out waiting for the GUI thread)")
+            return Check(name, SKIP, "Qt probe did not return (timed out waiting for the GUI thread)", evidence=ca_evidence)
         evidence = [
             f"GET {url}",
             f"status = {result.status}",
             f"qt error = {result.error or '(none)'}",
             f"body = {result.body[:200]}",
+            *ca_evidence,
         ]
         if result.status is not None:
             # An HTTP status means the request/response exchange completed, so the Qt
             # stack DID reach the server.  Qt also fills errorString() for any 4xx/5xx
             # ("server replied: Not Found"), which is not a transport failure --
             # treating it as one reported a working network as broken.
+            self._qt_reached_server = True
             detail = f"HTTP {result.status} via the QGIS/Qt stack ({result.elapsed_ms}ms)"
             if result.error:
                 detail += f" -- Qt calls this an error ('{result.error}') because it reports 4xx/5xx that way"
             return Check(name, PASS, detail, evidence=evidence)
+        self._qt_reached_server = False
         return Check(
             name,
             FAIL,
@@ -642,7 +938,7 @@ class DiagnosticsRunner:
         url = f"{API_URI}/auth/callback?nonce=AAAAAAAAAAAAAAAAAAAAAAAA"
         response, error = self._http("GET", url)
         if response is None:
-            return Check("OAuth callback route", FAIL, f"Could not reach {url} -- {error}")
+            return Check("OAuth callback route", FAIL, f"Could not reach {url} -- {error}", advice=self._unreachable_advice(error))
         evidence = [f"GET {url}", f"status = {response.status_code}", f"body = {response.text[:200]}"]
         if response.status_code == 400 and "authorization code" in response.text:
             return Check("OAuth callback route", PASS, "HTTP 400 (expected: no authorization code supplied)")
@@ -673,7 +969,7 @@ class DiagnosticsRunner:
         url = f"{API_URI}/auth/poll/{nonce}"
         first, error = self._http("GET", url)
         if first is None:
-            return Check("OAuth poll route", FAIL, f"Could not reach {url} -- {error}")
+            return Check("OAuth poll route", FAIL, f"Could not reach {url} -- {error}", advice=self._unreachable_advice(error))
         second, _ = self._http("GET", url)
 
         first_body = first.text[:120]
@@ -751,7 +1047,7 @@ class DiagnosticsRunner:
                 "Auth0 authorize endpoint",
                 FAIL,
                 f"Could not reach {AUTH_DOMAIN} -- {error}",
-                advice=("The browser will not be able to open the login page either. Check that auth.riverscapes.net is\nallowed by the proxy/firewall."),
+                advice=describe_tls_failure(error) or ("The browser will not be able to open the login page either. Check that auth.riverscapes.net is\nallowed by the proxy/firewall."),
             )
         body = response.text
         evidence = [f"GET https://{AUTH_DOMAIN}/authorize?...", f"status = {response.status_code}", f"redirect_uri = {redirect_uri}"]
@@ -860,21 +1156,18 @@ class DiagnosticsRunner:
         mid-upload.
         """
         started = datetime.datetime.now()
-        try:
-            context = ssl.create_default_context()
-            with socket.create_connection((host, 443), timeout=REQUEST_TIMEOUT) as raw:
-                with context.wrap_socket(raw, server_hostname=host) as tls:
-                    protocol = tls.version()
-        except Exception as exc:
+        context, _described = _requests_context()
+        _cert, protocol, _cipher, error = self._handshake(host, context)
+        if error is not None:
             return Check(
                 f"S3 / upload host: {host}",
                 WARN,
-                f"Not reachable: {exc}",
+                f"Not reachable: {error}",
                 advice=(
                     "If the API checks pass but this fails, uploads will log in fine and then fail while transferring\n"
                     "the actual files. Ask the network team to allow the S3 bucket host(s) that appear in the upload\n"
                     "URLs. If the exact bucket is known, paste one of its presigned URLs into the 'extra URL' box and\n"
-                    "re-run."
+                    "re-run." + self._direct_probe_note()
                 ),
             )
         elapsed = int((datetime.datetime.now() - started).total_seconds() * 1000)
@@ -903,19 +1196,20 @@ class DiagnosticsRunner:
             addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
         except Exception as exc:
             return Check(name, FAIL, f"Could not resolve {host}: {exc}")
-        try:
-            context = ssl.create_default_context()
-            with socket.create_connection((host, 443), timeout=REQUEST_TIMEOUT) as raw:
-                with context.wrap_socket(raw, server_hostname=host) as tls:
-                    protocol = tls.version()
-                    issuer = _rdn_to_dict(tls.getpeercert().get("issuer"))
+        context, _described = _requests_context()
+        cert, protocol, _cipher, error = self._handshake(host, context)
+        if error is None:
+            issuer = _rdn_to_dict(cert.get("issuer"))
             issuer_name = issuer.get("organizationName") or issuer.get("commonName") or "?"
-        except Exception as exc:
+        else:
+            exc = error
             return Check(
                 name,
                 FAIL,
                 f"{host} resolved to {', '.join(addresses)} but the TLS handshake failed: {exc}",
-                advice="This host is reachable but its certificate is not trusted -- the same TLS-interception problem, on the upload path.",
+                advice="This host is reachable but its certificate is not trusted -- the same TLS-interception problem, on the upload path."
+                + ("\n\nThis check verifies with the same CA list the plugin uses, so a failure here means the upload\npath really is broken for this URL." if not is_cert_verification_error(error) else "")
+                + self._direct_probe_note(),
             )
         elapsed = int((datetime.datetime.now() - started).total_seconds() * 1000)
         evidence = [
@@ -929,9 +1223,14 @@ class DiagnosticsRunner:
     def run(self) -> DiagnosticsReport:
         """Run every probe and return the assembled report."""
         report = DiagnosticsReport(started=datetime.datetime.now(), extra_url=self.extra_url)
+        # Settle CA trust first: this makes the run test exactly the configuration the
+        # plugin uses at runtime (certifi + the operating system trust store), instead
+        # of reporting on a list that would only be in effect without the merge.
+        self.trust = install_trust(log=self.log)
         self._environment.extend(self._base_environment_lines())
         self._guard("Versions and environment", self.environment_check)
         self._guard("CA bundle freshness", self.ca_bundle_check)
+        self._guard("Python trust store", self.trust_store_check)
         self._guard("Proxy configuration", self.proxy_check)
 
         for host in HOST_PURPOSE:
@@ -956,8 +1255,47 @@ class DiagnosticsRunner:
 
         report.checks = self.checks
         report.environment = self._environment
+        report.diagnosis = self._build_diagnosis()
         report.finished = datetime.datetime.now()
         return report
+
+    def _build_diagnosis(self) -> str:
+        """Draw one conclusion from the checks together, when the evidence lines up.
+
+        The case worth naming is specific and common on enterprise networks: the
+        certificate the Data Exchange presents is signed by an internal CA that the
+        operating system trusts (so Qt/QGIS and the browser get through) but that
+        Python cannot verify.  Saying this once, plainly, saves the client from
+        reading sixteen checks to work it out -- and gives them something to forward
+        to their IT department.
+        """
+        if not self._ssl_failures or not self._non_public_issuers:
+            return ""
+        hosts = sorted(self._non_public_issuers)
+        issuers = sorted({self._non_public_issuers[host] for host in hosts})
+        issuer = " / ".join(issuers[:3]) or "an internal certificate authority"
+        # The first line is also the dialog's headline, so it has to stand on its own:
+        # name the hosts AND the organisation that signs them.
+        lines = [f"TLS interception: {', '.join(hosts)} are re-signed by '{issuer}', so Python cannot verify them."]
+        if self._qt_reached_server:
+            lines.append("The QGIS/Qt stack reached the same host successfully, so the network path is open: the browser")
+            lines.append("and QGIS work while the plugin cannot log in. Only Python's certificate list is wrong.")
+        status = self.trust or trust_status()
+        if status.source == "merged":
+            lines.append(f"The plugin merged {status.os_roots_added} operating-system CA(s) into the {status.certifi_roots} in certifi and the")
+            lines.append("certificates above still failed, so this CA is in neither list: it must be installed on this")
+            lines.append("machine, or the Data Exchange hosts must be exempted from TLS inspection.")
+        elif status.preset:
+            lines.append(f"{MERGE_ENV_VAR} is set in the environment, so trust is managed outside the plugin -- the CA")
+            lines.append("above is not in the list that variable points at.")
+        else:
+            lines.append(f"The plugin's operating-system trust merge did not run ({status.source}), so Python verifies against")
+            lines.append("certifi's bundled list alone: see the 'Python trust store' check.")
+        lines.append("")
+        lines.append("Fixes, best first: (1) ask IT to exempt *.riverscapes.net from TLS inspection (they already exempt")
+        lines.append("*.amazonaws.com, which is why S3 uploads still work); or (2) ask IT for the root CA of the proxy")
+        lines.append("above and install it in the machine's trust store, then re-run this tool.")
+        return "\n".join(lines)
 
 
 def _plugin_version() -> str:
@@ -987,6 +1325,60 @@ def _plugin_version() -> str:
     return "unknown"
 
 
+def _qt_system_ca_count() -> int | None:
+    """How many CA certificates Qt itself trusts, or None if it cannot be read.
+
+    Worth reporting because the two stacks read *different* stores on Linux: Qt (and
+    the browser) use the distribution's ``ca-certificates`` package, while `requests`
+    uses certifi.  A machine with ``ca-certificates`` missing or stale therefore shows
+    up as a large number here next to an empty OS store in the trust check.
+    """
+    try:
+        from qgis.PyQt.QtNetwork import QSslSocket
+
+        return len(QSslSocket.systemCaCertificates())
+    except Exception:
+        return None
+
+
+def _requests_context() -> tuple[ssl.SSLContext, str]:
+    """The SSLContext `requests` will verify with, plus a description of it.
+
+    The description is used verbatim in check results, so it has to stay true on every
+    platform -- in particular it must not call a bare ``create_default_context()`` "the
+    operating system trust store", which is only true on Windows and Linux.
+    """
+    try:
+        from .trust import merged_cafile
+
+        cafile = merged_cafile()
+    except Exception:
+        cafile = ""
+    if cafile:
+        try:
+            return ssl.create_default_context(cafile=cafile), f"the merged CA bundle requests uses ({cafile})"
+        except Exception:
+            pass
+    # No merge: requests falls back to certifi, so verify with certifi's list rather
+    # than with create_default_context(), which on Windows/Linux reads a *different*
+    # store than requests does.
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where()), "certifi's CA list, which requests falls back to when there is no merged bundle"
+    except Exception:
+        return ssl.create_default_context(), "Python's default CA sources"
+
+
+def _default_context() -> tuple[ssl.SSLContext, str]:
+    """A bare context: what Python trusts with no help from this plugin.
+
+    Windows ROOT/CA stores and OpenSSL's default paths only -- macOS roots live in
+    the Keychain and are NOT included, which is exactly why the plugin merges them in.
+    """
+    return ssl.create_default_context(), "Python's default CA sources (macOS Keychain roots are not among them)"
+
+
 def _rdn_to_dict(rdns) -> dict:
     """Flatten the ``ssl`` module's issuer/subject structure into a plain dict.
 
@@ -1011,18 +1403,26 @@ def _now() -> float:
 
 
 def _certifi_line() -> str:
-    """Describe the CA bundle `requests` will use."""
+    """Describe the CA bundle `requests` will actually verify against.
+
+    Honours REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE, because the plugin sets the former
+    when it merges the operating system trust store -- and the report must show the
+    list that is really in use, not the one that would be used without it.
+    """
     try:
         import certifi
 
-        path = certifi.where()
+        override = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or ""
+        path = override or certifi.where()
         try:
             with open(path, encoding="utf-8", errors="replace") as handle:
                 count = handle.read().count("BEGIN CERTIFICATE")
         except Exception:
             count = -1
         size = os.path.getsize(path) if os.path.exists(path) else -1
-        return f"certifi {certifi.__version__} -> {path} ({count} roots, {size} bytes)"
+        var = "REQUESTS_CA_BUNDLE" if os.environ.get("REQUESTS_CA_BUNDLE") else "CURL_CA_BUNDLE"
+        source = f"{var} override" if override else f"certifi {certifi.__version__}"
+        return f"{source} -> {path} ({count} roots, {size} bytes)"
     except Exception as exc:
         return f"(could not load certifi: {exc})"
 

@@ -36,6 +36,7 @@ import os
 import socket
 import ssl
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -46,6 +47,10 @@ import requests
 # (``python3 test/test_diagnostics.py``):
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_TEST_DIR)
+
+# The trust-store merge writes a CA bundle somewhere; send it to a throwaway
+# directory so a test run neither touches nor depends on the real user cache.
+os.environ.setdefault("RS_CA_BUNDLE_DIR", os.path.join(tempfile.gettempdir(), "qrave-diagnostics-test-ca"))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
@@ -242,6 +247,7 @@ from src.classes.diagnostics import (
     QtProbeResult,
     _plugin_version,
 )
+import src.classes.diagnostics as diagnostics_module
 from src.classes.GraphQLAPI import GraphQLAPI
 from src.project_upload_dialog import (
     SERVER_JOB_POLL_MS,
@@ -285,6 +291,33 @@ class FakeResponse:
 def _make_runner(**kwargs):
     """Build a runner with every probe's network access under the caller's control."""
     return DiagnosticsRunner(**kwargs)
+
+
+def _run_full(**kwargs):
+    """Run a complete diagnostics run with every socket under the caller's control.
+
+    The tests that care about a whole report (the trust check's position, the
+    diagnosis block) need a run that neither hangs nor depends on the network.
+    """
+    response = FakeResponse(200, '{"data":{"__typename":"Query"}}', {"data": {"__typename": "Query"}})
+    infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.2.3.4", 443))]
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch("src.classes.diagnostics.requests.request", return_value=response))
+        stack.enter_context(mock.patch("src.classes.diagnostics.socket.getaddrinfo", return_value=infos))
+        _patch_tls(stack)
+        return _make_runner(**kwargs).run()
+
+
+def _trust(**kwargs):
+    """Build a TrustStatus, so tests do not depend on this machine's real trust store.
+
+    ``trust.install()`` caches its result in a module global, which makes the real
+    status both process-wide and machine-specific -- exactly what a test must not
+    assert against.
+    """
+    from src.classes.trust import TrustStatus
+
+    return TrustStatus(**kwargs)
 
 
 def _log_text(dialog) -> str:
@@ -690,14 +723,175 @@ class TestDnsAndTlsProbes(unittest.TestCase):
         with mock.patch("src.classes.diagnostics.ssl.create_default_context", return_value=context), mock.patch("src.classes.diagnostics.socket.create_connection", return_value=connection):
             check = _make_runner().tls_check("api.data.riverscapes.net")
         self.assertEqual(check.status, FAIL)
-        self.assertIn("TLS interception", check.advice)
+        # The advice must name the cause, not just restate the exception.
+        self.assertIn("certificate verification failed", check.advice)
+        self.assertIn("trust store", check.advice)
+
+
+class TestTlsCheckTestsTheListRequestsUses(unittest.TestCase):
+    """A bare ``create_default_context()`` is NOT "the operating system trust store".
+
+    Measured on macOS: under QGIS 3.42's own Python 3.9 it adds 0 roots to certifi's
+    138, because macOS keeps its roots in the Keychain rather than in OpenSSL's default
+    paths -- the same call under Homebrew's Python 3.11 adds 75. A TLS check that used
+    it unconditionally would report "verification failed even with the operating system
+    trust store" for hosts the plugin can actually reach, sending the reader after the
+    wrong problem, and would never notice a merge that failed to include the CA.
+    """
+
+    def test_the_merged_bundle_is_what_the_handshake_verifies_with(self):
+        sentinel = mock.MagicMock()
+        with (
+            mock.patch("src.classes.trust.merged_cafile", return_value="/tmp/rs-ca.pem"),
+            mock.patch("src.classes.diagnostics.ssl.create_default_context", return_value=sentinel) as make,
+        ):
+            context, described = diagnostics_module._requests_context()
+        self.assertIs(context, sentinel)
+        make.assert_called_once_with(cafile="/tmp/rs-ca.pem")
+        self.assertIn("/tmp/rs-ca.pem", described)
+
+    def test_without_a_merge_it_verifies_with_certifi(self):
+        # requests ignores the OS store; with no merge its list IS certifi, so the
+        # hand-shake has to use certifi rather than a context that reads another store.
+        with mock.patch("src.classes.trust.merged_cafile", return_value=""), mock.patch("src.classes.diagnostics.ssl.create_default_context") as make:
+            _context, described = diagnostics_module._requests_context()
+        self.assertIn("certifi", described)
+        self.assertEqual(make.call_args.kwargs.get("cafile"), __import__("certifi").where())
+
+    def test_a_verification_failure_never_claims_the_os_store_was_tried(self):
+        runner = _make_runner()
+        failure = ssl.SSLCertVerificationError("certificate verify failed: self-signed certificate in certificate chain")
+        runner._handshake = lambda host, context: ({}, "?", "?", failure)
+        check = runner.tls_check("api.data.riverscapes.net")
+        self.assertEqual(check.status, FAIL)
+        # Both contexts are named, and neither claim is made about a store that was not read.
+        self.assertNotIn("even with the operating system trust store", check.detail)
+        self.assertNotIn("even with the operating system trust store", check.advice)
+        self.assertIn("keychain", check.advice.lower())
+
+    def test_a_split_between_the_two_lists_is_the_finding(self):
+        """The merge should have covered this: requests refuses, plain Python does not."""
+        seen = []
+
+        def handshake(host, context):
+            seen.append(context)
+            if len(seen) == 1:
+                return {}, "?", "?", ssl.SSLCertVerificationError("certificate verify failed")
+            return {}, "?", "?", None
+
+        runner = _make_runner()
+        runner._handshake = handshake
+        check = runner.tls_check("api.data.riverscapes.net")
+        self.assertEqual(check.status, FAIL)
+        self.assertEqual(len(seen), 2)
+        self.assertIsNot(seen[0], seen[1])
+        self.assertIn("accepts it", check.detail)
+        self.assertIn("REQUESTS_CA_BUNDLE", check.advice)
+
+    def test_the_evidence_names_the_list_that_verified(self):
+        cert = dict(AMAZON_CERT)
+        context, connection = _tls_mocks(cert)
+        with mock.patch("src.classes.diagnostics.ssl.create_default_context", return_value=context), mock.patch("src.classes.diagnostics.socket.create_connection", return_value=connection):
+            check = _make_runner().tls_check("api.data.riverscapes.net")
+        self.assertTrue(any(line.startswith("verified with = ") for line in check.evidence), check.evidence)
+
+
+class TestProxyAwareness(unittest.TestCase):
+    """On a protected network the only route out is the proxy; raw sockets do not use it.
+
+    The raw-socket checks connect straight out on purpose (that is what the plugin's TLS
+    and upload paths do), so on a proxy-only network they fail while the plugin works.
+    Every failure they report has to say so, or support reads it as "the network is down".
+    """
+
+    def test_a_failed_direct_check_names_the_proxy(self):
+        runner = _make_runner()
+        runner._handshake = lambda host, context: ({}, "?", "?", OSError("Connection refused"))
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:8080"}):
+            check = runner.tls_check("api.data.riverscapes.net")
+        self.assertEqual(check.status, FAIL)
+        self.assertIn("proxy is configured", check.advice)
+        self.assertIn("HTTPS_PROXY=http://proxy.corp.example:8080", check.advice)
+        self.assertIn("through the configured proxy", check.advice)
+
+    def test_a_qgis_configured_proxy_counts_too(self):
+        # QGIS's own proxy settings are how most corporate Windows installs are set up.
+        runner = _make_runner()
+        runner._qgis_proxy_lines = lambda: ["proxyEnabled = True", "proxyType = 1", "proxyHost = proxy.corp.example", "proxyPort = 8080"]
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "", "https_proxy": "", "HTTP_PROXY": "", "http_proxy": ""}):
+            self.assertEqual(runner._proxy_in_effect(), "QGIS proxy settings (proxy.corp.example:8080)")
+            self.assertIn("proxy is configured", runner._direct_probe_note())
+
+    def test_no_proxy_means_no_caveat(self):
+        runner = _make_runner()
+        runner._qgis_proxy_lines = lambda: ["proxyEnabled = False"]
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "", "https_proxy": "", "HTTP_PROXY": "", "http_proxy": ""}):
+            self.assertEqual(runner._proxy_in_effect(), "")
+            self.assertEqual(runner._direct_probe_note(), "")
+
+    def test_a_407_is_named_on_every_affected_check(self):
+        """An authenticated proxy answers 407 to everything, so name it everywhere."""
+        runner = _make_runner()
+        response = mock.MagicMock(status_code=407, text="Proxy Authentication Required", elapsed=mock.MagicMock(total_seconds=lambda: 0.1))
+        with mock.patch("src.classes.diagnostics.requests.request", return_value=response):
+            # Through _guard, exactly as run() runs every probe.
+            first = runner._guard("GraphQL API reachable", runner.graphql_check)
+            second = runner._guard("Something else entirely", lambda: Check("Something else entirely", FAIL, "boom"))
+        self.assertEqual(runner._proxy_auth_body, "Proxy Authentication Required")
+        for check in (first, second):
+            self.assertIn("proxy answered 407", check.advice)
+            self.assertIn("HTTPS_PROXY=http://", check.advice)
+
+    def test_a_passing_check_is_not_saddled_with_the_proxy_advice(self):
+        runner = _make_runner()
+        runner._proxy_auth_body = "Proxy Authentication Required"
+        check = runner._guard("Fine", lambda: Check("Fine", PASS, "all good"))
+        self.assertEqual(check.advice, "")
+
+
+class TestQtSystemCaCount(unittest.TestCase):
+    """Qt reads the distribution's ca-certificates on Linux, requests reads certifi."""
+
+    def test_reports_the_count(self):
+        class FakeQSslSocket:
+            @staticmethod
+            def systemCaCertificates():
+                return [1, 2, 3]
+
+        with mock.patch.dict(sys.modules["qgis.PyQt.QtNetwork"].__dict__, {"QSslSocket": FakeQSslSocket}):
+            self.assertEqual(diagnostics_module._qt_system_ca_count(), 3)
+
+    def test_unreadable_is_none_not_an_exception(self):
+        class Exploding:
+            @staticmethod
+            def systemCaCertificates():
+                raise RuntimeError("no TLS backend")
+
+        with mock.patch.dict(sys.modules["qgis.PyQt.QtNetwork"].__dict__, {"QSslSocket": Exploding}):
+            self.assertIsNone(diagnostics_module._qt_system_ca_count())
+
+    def test_the_count_appears_in_the_qt_check_evidence(self):
+        runner = _make_runner(qt_probe=lambda url, ms: QtProbeResult(status=200, error="", body="ok", elapsed_ms=5))
+        with mock.patch.object(diagnostics_module, "_qt_system_ca_count", return_value=148):
+            check = runner.qt_stack_check("https://api.test/health")
+        self.assertTrue(any("148" in line for line in check.evidence), check.evidence)
+
+    def test_the_count_is_reported_even_when_the_probe_is_unavailable(self):
+        with mock.patch.object(diagnostics_module, "_qt_system_ca_count", return_value=7):
+            check = _make_runner().qt_stack_check("https://api.test/")
+        self.assertEqual(check.status, SKIP)
+        self.assertTrue(any("7 certificate(s)" in line for line in check.evidence), check.evidence)
 
 
 class TestCaBundleProbe(unittest.TestCase):
     """A QGIS-bundled CA list can be years old; that is a real failure cause."""
 
     def test_warn_on_a_stale_bundle(self):
-        with mock.patch("src.classes.diagnostics._certifi_age_months", return_value=79.0), mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}):
+        with (
+            mock.patch("src.classes.diagnostics._certifi_age_months", return_value=79.0),
+            mock.patch("src.classes.diagnostics.trust_status", return_value=_trust(source="certifi-only", certifi_roots=136)),
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}),
+        ):
             check = _make_runner().ca_bundle_check()
         self.assertEqual(check.status, WARN)
         self.assertIn("79 months old", check.detail)
@@ -706,12 +900,20 @@ class TestCaBundleProbe(unittest.TestCase):
         self.assertIn("SSL_CERT_FILE", check.advice)
 
     def test_pass_on_a_current_bundle(self):
-        with mock.patch("src.classes.diagnostics._certifi_age_months", return_value=3.0), mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}):
+        with (
+            mock.patch("src.classes.diagnostics._certifi_age_months", return_value=3.0),
+            mock.patch("src.classes.diagnostics.trust_status", return_value=_trust(source="certifi-only", certifi_roots=136)),
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}),
+        ):
             check = _make_runner().ca_bundle_check()
         self.assertEqual(check.status, PASS)
 
     def test_an_override_means_the_bundled_list_is_not_used(self):
-        with mock.patch("src.classes.diagnostics._certifi_age_months", return_value=79.0), mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "/etc/cacert.pem"}):
+        with (
+            mock.patch("src.classes.diagnostics._certifi_age_months", return_value=79.0),
+            mock.patch("src.classes.diagnostics.trust_status", return_value=_trust(source="preset", bundle_path="/etc/cacert.pem", preset=True)),
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "/etc/cacert.pem"}),
+        ):
             check = _make_runner().ca_bundle_check()
         self.assertEqual(check.status, PASS)
         self.assertIn("/etc/cacert.pem", check.detail)
@@ -720,11 +922,195 @@ class TestCaBundleProbe(unittest.TestCase):
         with mock.patch("src.classes.diagnostics._certifi_age_months", return_value=None):
             self.assertEqual(_make_runner().ca_bundle_check().status, SKIP)
 
+    def test_a_merged_bundle_compensates_for_a_stale_certifi(self):
+        # The plugin's own merge is certifi PLUS the OS store, so a stale certifi is
+        # still worth reporting -- it must not be mistaken for an IT override that
+        # makes the bundled list irrelevant.  But it is no longer a warning: the merge
+        # is the fix for exactly this problem, and a WARN on a configuration that
+        # already compensates sends the reader after a solved problem.
+        with (
+            mock.patch("src.classes.diagnostics._certifi_age_months", return_value=79.0),
+            mock.patch(
+                "src.classes.diagnostics.trust_status",
+                return_value=_trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=136, os_roots_added=4, env_var_set=True),
+            ),
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "/tmp/rs-ca.pem", "CURL_CA_BUNDLE": ""}),
+        ):
+            check = _make_runner().ca_bundle_check()
+        self.assertEqual(check.status, INFO)
+        self.assertIn("79 months old", check.detail)
+        self.assertIn("adds 4 current operating-system CA(s)", check.detail)
+        self.assertTrue(any("/tmp/rs-ca.pem" in line for line in check.evidence), check.evidence)
+        self.assertIn("neither list", check.advice)
+
+    def test_a_stale_certifi_that_is_not_merged_is_still_a_warning(self):
+        # QGIS 3.42 ships certifi 2020.04.05.1 (~80 months) on every platform; with no
+        # merge to cover for it that is a genuine, documented failure cause.
+        with (
+            mock.patch("src.classes.diagnostics._certifi_age_months", return_value=80.0),
+            mock.patch("src.classes.diagnostics.trust_status", return_value=_trust(source="certifi-only", certifi_roots=138)),
+            mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""}),
+        ):
+            check = _make_runner().ca_bundle_check()
+        self.assertEqual(check.status, WARN)
+        self.assertIn("80 months old", check.detail)
+
     def test_age_is_read_from_the_date_based_version(self):
         from src.classes.diagnostics import _certifi_age_months
 
         # certifi versions are release dates, so no network access is needed.
         self.assertIsInstance(_certifi_age_months(), float)
+
+
+class TestTrustStoreProbe(unittest.TestCase):
+    """The check that explains 'the browser works and the plugin does not'."""
+
+    def test_reports_a_merged_bundle(self):
+        status = _trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=136, os_roots_added=7, env_var_set=True, added_issuers=["Department of the Interior"])
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertEqual(check.status, PASS)
+        self.assertIn("plus 7 from the operating system", check.detail)
+        self.assertTrue(any("Department of the Interior" in line for line in check.evidence), check.evidence)
+
+    def test_lists_only_the_first_few_added_issuers(self):
+        status = _trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=1, os_roots_added=20, env_var_set=True, added_issuers=[f"CA {n}" for n in range(20)])
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertTrue(any("and 14 more" in line for line in check.evidence), check.evidence)
+
+    def test_an_environment_override_is_respected_not_fought(self):
+        status = _trust(source="preset", bundle_path="/etc/cacert.pem", preset=True, certifi_roots=136)
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertEqual(check.status, PASS)
+        self.assertIn("already set by the environment", check.detail)
+
+    def test_certifi_only_and_public_issuers_is_merely_informational(self):
+        # On a machine with no interception there is simply nothing to merge: that is
+        # not a warning, and saying so would train the reader to ignore warnings.
+        status = _trust(source="certifi-only", certifi_roots=136)
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertEqual(check.status, INFO)
+
+    def test_certifi_only_plus_an_internal_issuer_is_a_warning(self):
+        status = _trust(source="certifi-only", certifi_roots=136)
+        runner = _make_runner()
+        runner._non_public_issuers["api.data.riverscapes.net"] = "Department of the Interior / co_ssl.doi.net"
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = runner.trust_store_check()
+        self.assertEqual(check.status, WARN)
+        self.assertIn("non-public CA", check.detail)
+        # No OS reader contributed anything, so the report cannot claim the CA is
+        # absent -- on macOS the Keychain is the store, not the OpenSSL paths.
+        self.assertIn("not in certifi's list", check.advice)
+        self.assertIn("REQUESTS_CA_BUNDLE", check.advice)
+
+    def test_certifi_only_with_a_populated_os_store_is_definitive(self):
+        # The OS store WAS read and still has nothing: the CA really is absent.
+        status = _trust(source="certifi-only", certifi_roots=136, os_sources=["ssl default paths"])
+        runner = _make_runner()
+        runner._non_public_issuers["api.data.riverscapes.net"] = "Department of the Interior / co_ssl.doi.net"
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = runner.trust_store_check()
+        self.assertEqual(check.status, WARN)
+        self.assertIn("NEITHER", check.advice)
+        self.assertNotIn("REQUESTS_CA_BUNDLE", check.advice)
+
+    def test_the_os_store_reader_is_named_in_the_evidence(self):
+        status = _trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=136, os_roots_added=7, env_var_set=True, os_sources=["ssl default paths", "macOS system keychains"])
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertTrue(any("macOS system keychains" in line for line in check.evidence), check.evidence)
+
+    def test_a_failed_merge_is_a_warning_that_quotes_the_error(self):
+        status = _trust(source="unavailable", error="PermissionError: [Errno 13] Permission denied")
+        with mock.patch("src.classes.diagnostics.trust_status", return_value=status):
+            check = _make_runner().trust_store_check()
+        self.assertEqual(check.status, WARN)
+        self.assertIn("Permission denied", check.detail)
+
+    def test_the_runner_installs_trust_before_any_probe(self):
+        """The run must test the configuration the plugin actually uses at runtime."""
+        status = _trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=136, os_roots_added=2, env_var_set=True)
+        with mock.patch("src.classes.diagnostics.install_trust", return_value=status) as install:
+            report = _run_full()
+        install.assert_called_once()
+        # ...and the trust check then reports THAT status rather than re-reading it.
+        check = next(c for c in report.checks if c.name == "Python trust store")
+        self.assertEqual(check.status, PASS)
+        self.assertIn("plus 2 from the operating system", check.detail)
+
+
+class TestDiagnosis(unittest.TestCase):
+    """The report must draw the conclusion, not just present the evidence.
+
+    A client cannot be expected to read sixteen checks and infer that their network
+    is re-signing certificates; the report has to say it once, plainly.
+    """
+
+    def _intercepted(self, qt_reached=True, trust=None):
+        report = DiagnosticsReport()
+        report.diagnosis = ""
+        runner = _make_runner()
+        runner._non_public_issuers["api.data.riverscapes.net"] = "Department of the Interior / co_ssl.doi.net"
+        runner._non_public_issuers["auth.riverscapes.net"] = "Department of the Interior / co_ssl.doi.net"
+        runner._ssl_failures.append("POST https://api.data.riverscapes.net/: SSLError: certificate verify failed")
+        runner._qt_reached_server = qt_reached
+        runner.trust = trust if trust is not None else _trust(source="merged", bundle_path="/tmp/rs-ca.pem", certifi_roots=136, os_roots_added=7, env_var_set=True)
+        return report, runner, runner._build_diagnosis()
+
+    def test_the_headline_leads_with_the_conclusion(self):
+        """In the dialog this one line is often all anybody reads."""
+        report, _runner, text = self._intercepted()
+        report.diagnosis = text
+        report.checks = [Check("GraphQL API reachable", FAIL, "nope")]
+        self.assertIn("TLS interception", report.headline())
+        self.assertIn("Department of the Interior", report.headline())
+
+    def test_names_the_interception_and_the_issuer(self):
+        _, _, text = self._intercepted()
+        self.assertIn("TLS interception", text)
+        self.assertIn("Department of the Interior / co_ssl.doi.net", text)
+        self.assertIn("api.data.riverscapes.net", text)
+
+    def test_notes_that_qt_got_through_so_the_network_is_open(self):
+        _, _, text = self._intercepted(qt_reached=True)
+        self.assertIn("QGIS/Qt stack reached the same host", text)
+
+    def test_says_the_merge_did_not_help_when_it_ran(self):
+        _, _, text = self._intercepted()
+        self.assertIn("merged 7 operating-system CA(s)", text)
+        self.assertIn("in neither list", text)
+
+    def test_says_so_when_the_merge_did_not_run(self):
+        _, _, text = self._intercepted(trust=_trust(source="certifi-only", certifi_roots=136))
+        self.assertIn("merge did not run (certifi-only)", text)
+
+    def test_points_at_both_fixes(self):
+        _, _, text = self._intercepted()
+        self.assertIn("exempt *.riverscapes.net from TLS inspection", text)
+        self.assertIn("install it in the machine's trust store", text)
+
+    def test_is_silent_when_nothing_points_at_interception(self):
+        runner = _make_runner()
+        runner.trust = _trust(source="merged", bundle_path="/tmp/rs-ca.pem")
+        self.assertEqual(runner._build_diagnosis(), "")
+
+    def test_is_silent_when_the_issuer_is_public(self):
+        runner = _make_runner()
+        runner._ssl_failures.append("POST https://api.data.riverscapes.net/: SSLError: certificate verify failed")
+        runner.trust = _trust(source="certifi-only", certifi_roots=136)
+        self.assertEqual(runner._build_diagnosis(), "")
+
+    def test_the_report_renders_it_above_the_environment(self):
+        report, _, text = self._intercepted()
+        report.diagnosis = text
+        report.checks = [Check("GraphQL API reachable", FAIL, "nope")]
+        body = report.text()
+        self.assertIn("-- LIKELY CAUSE --", body)
+        self.assertLess(body.index("LIKELY CAUSE"), body.index("-- ENVIRONMENT"))
 
 
 class TestS3AndExtraUrlProbes(unittest.TestCase):
@@ -771,14 +1157,7 @@ class TestS3AndExtraUrlProbes(unittest.TestCase):
 class TestRunnerOrchestration(unittest.TestCase):
     """`run()` must always produce a report -- even when the machine is broken."""
 
-    def _run_with_network(self, **kwargs):
-        response = FakeResponse(200, '{"data":{"__typename":"Query"}}', {"data": {"__typename": "Query"}})
-        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.2.3.4", 443))]
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch("src.classes.diagnostics.requests.request", return_value=response))
-            stack.enter_context(mock.patch("src.classes.diagnostics.socket.getaddrinfo", return_value=infos))
-            _patch_tls(stack)
-            return _make_runner(**kwargs).run()
+    _run_with_network = staticmethod(_run_full)
 
     def test_produces_a_complete_report(self):
         seen = []

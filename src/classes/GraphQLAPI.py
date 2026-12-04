@@ -19,6 +19,7 @@ import requests
 
 from ..compat import QGSTASK_CAN_CANCEL, QGSTASK_SILENT
 from .settings import CONSTANTS
+from .trust import describe_tls_failure, is_cert_verification_error
 
 # Disable all the weird terminal noise from urllib3
 logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -26,6 +27,16 @@ logging.getLogger("urllib3").propagate = False
 
 CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 MAX_RETRIES = 5
+
+# Browser-login polling. The plugin polls one URL until the Data Exchange parks the
+# authorization code for our nonce (see docs/oauth-callback-flow.md).
+POLL_INTERVAL_S = 2  # matches the Node CLI
+POLL_DEADLINE_S = 5 * 60  # how long the user gets to finish logging in
+POLL_ERROR_LOG_EVERY = 30  # report a repeated transport error about once a minute
+MAX_CONSECUTIVE_SSL_FAILURES = 3  # ~6s of TLS failures is not a blip
+
+# How a user is told to get the full picture when something in this path fails.
+DIAGNOSTICS_HINT = "Run Tools -> 'Diagnose Connection to Data Exchange...' for a full connectivity report."
 
 # BASE is the name we want to use inside the settings keys
 MESSAGE_CATEGORY = CONSTANTS["logCategory"]
@@ -60,6 +71,12 @@ def generate_nonce() -> str:
 def _never_cancelled() -> bool:
     """Default ``cancel_check``: never treats the caller as cancelled."""
     return False
+
+
+def _brief_error(exc: BaseException) -> str:
+    """One-line ``TypeError: message`` summary of an exception, for log lines."""
+    text = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {text[:300]}" if text else type(exc).__name__
 
 
 class GraphQLAPIError(Exception):
@@ -457,8 +474,17 @@ class GraphQLAPI(QObject):
                 "redirect_uri": redirect_url,
             }
 
-            response = requests.post(authentication_url, headers={"content-type": "application/x-www-form-urlencoded"}, data=data, timeout=60)
-            response.raise_for_status()
+            try:
+                response = requests.post(authentication_url, headers={"content-type": "application/x-www-form-urlencoded"}, data=data, timeout=60)
+                response.raise_for_status()
+            except requests.RequestException as exc:
+                # Never let the token exchange fail silently: whatever went wrong here
+                # ends the login, so it gets a Critical log line and an actionable
+                # exception the dialog can show.
+                hint = describe_tls_failure(exc)
+                message = hint or f"Token exchange failed: {type(exc).__name__}: {exc}"
+                self.log(message, Qgis.Critical)
+                raise GraphQLAPIError(message) from exc
             res = response.json()
 
             self.access_token = res["access_token"]
@@ -497,17 +523,25 @@ class GraphQLAPI(QObject):
 
         Raises:
             GraphQLAPIError: if the server reports an auth error (e.g. the user
-                denied consent), the caller was cancelled, or the 5-minute deadline
-                passes before the code appears.
+                denied consent), the caller was cancelled, the certificate chain
+                cannot be verified (deterministic -- raised at once rather than
+                after five minutes of retries), or the 5-minute deadline passes
+                before the code appears.
         """
         logger = logging.getLogger(__name__)
         poll_url = f"{self.uri.rstrip('/')}/auth/poll/{nonce}"
-        interval = 2  # seconds between polls (matches the Node CLI)
-        deadline = time.time() + 5 * 60  # give the user ~5 minutes to log in
+        interval = POLL_INTERVAL_S
+        started = time.time()
+        deadline = started + POLL_DEADLINE_S  # give the user ~5 minutes to log in
         iteration = 0
+        consecutive_errors = 0
+        ssl_failures = 0
+        last_error = ""
         self.log(f"Waiting for browser authentication. Polling {poll_url}")
 
-        while time.time() < deadline:
+        # ``now`` is bound by the condition, so the elapsed time can be reported without
+        # a second clock call (and the tests can drive time deterministically).
+        while (now := time.time()) < deadline:
             # Honour QGIS task cancellation so the user can abort a stuck auth
             # attempt instead of waiting the full 5-minute deadline.
             if cancel_check():
@@ -518,8 +552,30 @@ class GraphQLAPI(QObject):
                 # 404 means the code is not parked yet; 5xx/network errors are
                 # transient -- keep polling in both cases (mirrors the Node CLI).
                 response = requests.get(poll_url, timeout=10)
+                consecutive_errors = 0
+                ssl_failures = 0
             except requests.RequestException as exc:
+                consecutive_errors += 1
+                last_error = _brief_error(exc)
                 logger.debug("Auth poll request failed; retrying: %s", exc)
+                if is_cert_verification_error(exc):
+                    # Deterministic: the same certificate is presented every 2 seconds,
+                    # so polling for five more minutes only hides an actionable
+                    # failure behind a misleading 'timed out'. Say what it is, now.
+                    message = describe_tls_failure(exc) or f"TLS failure talking to {poll_url}: {last_error}"
+                    self.log(f"Auth poll cannot continue. {message}", Qgis.Critical)
+                    raise GraphQLAPIError(message) from exc
+                if isinstance(exc, requests.exceptions.SSLError):
+                    ssl_failures += 1
+                    self.log(f"Auth poll TLS error ({ssl_failures}x): {last_error}", Qgis.Warning)
+                    if ssl_failures >= MAX_CONSECUTIVE_SSL_FAILURES:
+                        message = f"Could not establish a TLS connection to {poll_url} after {ssl_failures} attempts: {last_error}. {DIAGNOSTICS_HINT}"
+                        raise GraphQLAPIError(message) from exc
+                elif consecutive_errors == 1 or consecutive_errors % POLL_ERROR_LOG_EVERY == 0:
+                    # Loud on the first failure, then about once a minute rather than
+                    # every 2 seconds.  Silence here is what made this look like a
+                    # plain timeout in the field.
+                    self.log(f"Auth poll request failed ({consecutive_errors}x): {last_error}", Qgis.Warning)
 
             if response is not None:
                 status = response.status_code
@@ -537,7 +593,7 @@ class GraphQLAPI(QObject):
                             return body["code"]
                 elif status != 404:
                     # 4xx/5xx other than 404 are transient -- keep polling
-                    logger.debug("Auth poll returned status %s; retrying", status)
+                    self.log(f"Auth poll returned HTTP {status}; retrying", Qgis.Warning)
 
             iteration += 1
             # Don't spam the QGIS message log every 2s -- report progress about once a minute
@@ -545,7 +601,9 @@ class GraphQLAPI(QObject):
                 self.log(f"Still waiting for browser authentication... ({iteration * interval}s elapsed)")
             time.sleep(interval)
 
-        raise GraphQLAPIError("Timed out waiting for browser authentication. Please try again.")
+        waited = int(now - started)
+        detail = f" Last error: {last_error}." if last_error else ""
+        raise GraphQLAPIError(f"Timed out waiting for browser authentication after {waited}s.{detail} {DIAGNOSTICS_HINT}")
 
     def run_query(self, query: str, variables: dict[str, Any], callback: Callable[[RunGQLQueryTask], None]) -> RunGQLQueryTask:
         """Run a query asynchronously against the GraphQL API

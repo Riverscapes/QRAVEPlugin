@@ -30,6 +30,27 @@ def classFactory(iface):
     :type iface: QgsInterface
     """
     from .__version__ import __version__  # noqa: F401
+
+    # Trust configuration is settled here, before the first API call: `requests`
+    # verifies against certifi's bundled CA list and ignores the operating system
+    # trust store, which breaks every API call on a network that TLS-inspects
+    # traffic (see src/classes/trust.py).  Done at load time so no code path can
+    # miss it, and logged so support can see it happened.
+    try:
+        from qgis.core import Qgis, QgsMessageLog
+
+        from .src.classes.settings import CONSTANTS
+        from .src.classes.trust import install as install_trust
+
+        def _log_trust(message, level=None):
+            QgsMessageLog.logMessage(message, CONSTANTS["logCategory"], level if level is not None else Qgis.Info)
+
+        install_trust(log=_log_trust)
+    except Exception as exc:  # never let the trust step block plugin load
+        from qgis.core import Qgis, QgsMessageLog
+
+        QgsMessageLog.logMessage(f"CA trust setup skipped: {exc}", "Riverscapes Viewer", Qgis.Warning)
+
     from .src.qrave_toolbar import QRAVE
 
     return QRAVE(iface)

@@ -23,6 +23,7 @@ Notes on running:
 
 import os
 import re
+import ssl
 import sys
 import threading
 import types
@@ -212,6 +213,23 @@ NONCE = "n0nce_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
 # ---------------------------------------------------------------------------
+def _make_recording_api(uri):
+    """Like :func:`_make_api`, but keep every message the API logs.
+
+    Returns ``(api, logged)``, where ``logged()`` is the messages so far joined into
+    one string -- the point of the loud-logging change is that these messages exist.
+    """
+    api = object.__new__(GraphQLAPI)
+    api.uri = uri
+    messages = []
+
+    def log(message, level=None):
+        messages.append(str(message))
+
+    api.log = log
+    return api, lambda: "\n".join(messages)
+
+
 # generate_nonce
 # ---------------------------------------------------------------------------
 
@@ -306,7 +324,58 @@ class TestPollForAuthCode(unittest.TestCase):
         with mock.patch("src.classes.GraphQLAPI.requests.get", return_value=not_found), mock.patch("src.classes.GraphQLAPI.time.sleep"), mock.patch("src.classes.GraphQLAPI.time.time", side_effect=time_sequence):
             with self.assertRaises(GraphQLAPIError) as ctx:
                 api._poll_for_auth_code(NONCE)
-        self.assertIn("Timed out waiting for browser authentication. Please try again.", str(ctx.exception))
+        # The deadline message has to point at the diagnostic tool: in the field this
+        # timeout was reported as the whole symptom, with nothing else to go on.
+        self.assertIn("Timed out waiting for browser authentication after 500s", str(ctx.exception))
+        self.assertIn("Diagnose Connection to Data Exchange", str(ctx.exception))
+
+    def test_certificate_error_fails_immediately_instead_of_polling(self):
+        """A trust failure is deterministic -- 5 minutes of retries only hides it."""
+        api, logged = _make_recording_api("https://api.data.riverscapes.net")
+        cert_error = ssl.SSLCertVerificationError(1, "certificate verify failed: self-signed certificate in certificate chain")
+        ssl_error = requests.exceptions.SSLError(f"HTTPSConnectionPool(host='api.data.riverscapes.net', port=443): Max retries exceeded (Caused by SSLError({cert_error!r}))")
+        with mock.patch("src.classes.GraphQLAPI.requests.get", side_effect=ssl_error) as mock_get, mock.patch("src.classes.GraphQLAPI.time.sleep") as mock_sleep:
+            with self.assertRaises(GraphQLAPIError) as ctx:
+                api._poll_for_auth_code(NONCE)
+        self.assertIn("TLS certificate verification failed", str(ctx.exception))
+        self.assertIn("Diagnose Connection to Data Exchange", str(ctx.exception))
+        # One attempt, no sleeping, no waiting for the deadline.
+        self.assertEqual(mock_get.call_count, 1)
+        mock_sleep.assert_not_called()
+        self.assertIn("cannot continue", logged())
+
+    def test_repeated_tls_failures_give_up_after_a_few_attempts(self):
+        api, logged = _make_recording_api("https://api.data.riverscapes.net")
+        # No certificate marker: an intermittent TLS failure, which may be transient
+        # -- but it must not be swallowed into a later 'timed out' either.
+        error = requests.exceptions.SSLError("write operation timed out")
+        with mock.patch("src.classes.GraphQLAPI.requests.get", side_effect=error) as mock_get, mock.patch("src.classes.GraphQLAPI.time.sleep"):
+            with self.assertRaises(GraphQLAPIError) as ctx:
+                api._poll_for_auth_code(NONCE)
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertIn("Could not establish a TLS connection", str(ctx.exception))
+        self.assertIn("Auth poll TLS error (3x)", logged())
+
+    def test_transport_errors_are_logged_rather_than_swallowed(self):
+        api, logged = _make_recording_api("https://api.data.riverscapes.net")
+        responses = [requests.ConnectionError("connection refused")] + [_FakeResponse(404, {"error": "not_found"})] * 40
+        with mock.patch("src.classes.GraphQLAPI.requests.get", side_effect=responses), mock.patch("src.classes.GraphQLAPI.time.sleep"), mock.patch("src.classes.GraphQLAPI.time.time", side_effect=[1000.0, 1000.1, 1500.0]):
+            with self.assertRaises(GraphQLAPIError):
+                api._poll_for_auth_code(NONCE)
+        self.assertIn("Auth poll request failed (1x)", logged())
+        self.assertIn("ConnectionError: connection refused", logged())
+
+    def test_timeout_reports_the_last_transport_error(self):
+        api, _ = _make_recording_api("https://api.data.riverscapes.net")
+        with (
+            mock.patch("src.classes.GraphQLAPI.requests.get", side_effect=requests.ConnectionError("no route to host")),
+            mock.patch("src.classes.GraphQLAPI.time.sleep"),
+            mock.patch("src.classes.GraphQLAPI.time.time", side_effect=[1000.0, 1000.1, 1500.0]),
+        ):
+            with self.assertRaises(GraphQLAPIError) as ctx:
+                api._poll_for_auth_code(NONCE)
+        # The timeout must say WHAT failed, not just that time ran out.
+        self.assertIn("Last error: ConnectionError: no route to host", str(ctx.exception))
 
 
 # ---------------------------------------------------------------------------

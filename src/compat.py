@@ -8,7 +8,7 @@ All shared enum shims live here.  **Do not** duplicate ``USER_ROLE`` or
 other guards in individual source files — import from this module instead.
 """
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QStandardPaths, Qt
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QDialogButtonBox,
@@ -190,6 +190,15 @@ except AttributeError:
     NET_OP_CANCELED_ERROR = QNetworkReply.OperationCanceledError  # type: ignore[attr-defined]
     NET_NO_ERROR = QNetworkReply.NoError  # type: ignore[attr-defined]
     NET_HTTP_STATUS_ATTRIBUTE = QNetworkRequest.HttpStatusCodeAttribute  # type: ignore[attr-defined]
+
+
+# ── QStandardPaths: writable per-user locations ───────────────────────────────
+try:
+    # Qt 6 / PyQt6 — scoped enum
+    CACHE_LOCATION = QStandardPaths.StandardLocation.CacheLocation
+except AttributeError:
+    # Qt 5 / PyQt5 — flat enum
+    CACHE_LOCATION = QStandardPaths.CacheLocation  # type: ignore[attr-defined]
 
 
 # ── QGIS API compatibility ────────────────────────────────────────────────────

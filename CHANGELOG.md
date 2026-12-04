@@ -1,3 +1,23 @@
+## 2.0.8 ***(unreleased)***
+
+### Added
+- **Tools ▸ Diagnose Connection to Data Exchange…** — runs a graded set of network checks (DNS, TCP, TLS certificate, Auth0 discovery, OAuth callback endpoint, Data Exchange GraphQL, upload endpoint) and writes a report you can copy to the clipboard or save to a file and send to support. The report leads with a likely cause, and its header records the versions (QGIS, plugin, Python, Qt, requests, urllib3, certifi) plus the CA bundle in use, so a failure can be diagnosed without a screen share.
+- Corporate TLS interception is now worked around automatically. Many enterprise networks re-sign HTTPS traffic with their own CA; Python's `requests` trusts only `certifi`, so *every* Data Exchange call failed even though the browser and QGIS worked. On startup the plugin now merges `certifi`'s CAs with this machine's own trust store into a bundle and points `requests` at it. Four readers are used, because no single one covers every platform: the Windows ROOT/CA stores and OpenSSL's default paths (both via `ssl.create_default_context()`), the macOS system keychains (macOS keeps its roots in the Keychain and does **not** populate OpenSSL's default paths, so the `ssl` reader alone finds nothing on a Mac), and the distribution's CA bundle files (`/etc/ssl/certs/ca-certificates.crt` and friends, for Linux builds or sandboxes where OpenSSL's default paths are missing). On a build with no readable `certifi` at all — some Linux QGIS packages ship none — an operating-system-only bundle is installed rather than nothing. If a bundle is already set via `REQUESTS_CA_BUNDLE`, that wins and nothing is changed. Failures here are logged and never block startup.
+- Network checks that connect directly (DNS, TLS, S3 egress, extra URL) now say so when a proxy is configured, because on a proxy-only network they fail while the plugin works through the proxy; and a `407 Proxy Authentication Required` is named on every affected check, with the workaround. The Qt check reports how many CAs Qt itself trusts, which is how a Linux machine missing `ca-certificates` becomes visible.
+- The diagnostics report includes a **Python trust store** check (which bundle is used, how many CAs came from where, and the names of the added issuers).
+
+### Fixed
+- **Login no longer appears to time out at 5 minutes on a network that blocks it.** A TLS certificate failure during the OAuth callback poll was logged at debug level and swallowed, so the login sat there until the deadline and then reported a *timeout* — the wrong problem entirely. Certificate-verification errors now fail immediately with the reason, transport errors are logged (first one, then about once a minute), repeated TLS failures give up after a few attempts, and the deadline message carries the last error and points at the diagnostics tool.
+- Token exchange failures are now reported instead of disappearing silently.
+- **Failed uploads no longer report success.** When one or more file uploads failed, the queue still emitted its completion signal, so the upload dialog finalised the project as if everything had transferred; failures are now tracked per task and surfaced, and a failed queue reports failure.
+- The upload dialog no longer reports a false timeout when the server is still legitimately processing a large upload; it warns first and keeps waiting, and only then reports "still processing server-side" with a link to the project. Failures raised by the upload queue are now shown.
+
+### Changed
+- Diagnostics wording: the Qt/QGIS stack check reads a working HTTP response as success rather than as a transport error, the Auth0 check no longer blames the browser for a fault that is Python-only, and the report states the OS trust store actually read.
+- The TLS/egress checks now verify with the CA list `requests` will really use, rather than a bare `ssl.create_default_context()`. The old wording called the latter "the operating system trust store", which is only true on Windows and Linux: on macOS it omits the Keychain roots, so a host the plugin could reach was reported as unverifiable and the reader was sent after the wrong problem. When the two lists disagree, that difference is now reported as the finding.
+- A stale `certifi` is reported as information rather than a warning once the trust merge is in effect, since the merge is the fix for exactly that problem. (QGIS 3.42 ships `certifi` 2020.04.05.1 — about 80 months old — on every platform, which is what the first Mac report was showing.)
+- Verified on both plugin targets: QGIS 3.42.1 / Python 3.9.5 / Qt 5.15 and QGIS 4 (4.5.0-Master) / Python 3.12.11 / Qt 6.11, including a full run of the diagnostics dialog on each.
+
 ## 2.0.7 ***(October 21, 2026)***
 
 ### Fixed
